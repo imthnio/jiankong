@@ -2558,4 +2558,174 @@ class V120DomainTrafficTests(unittest.TestCase):
         self.assertEqual(data[('8.8.8.8', 'api.telegram.org')][0], 1000)
 
 
+class V130TableTests(unittest.TestCase):
+    """1.3.0：表格更直观（更新于、相对时间、7 天占比条、自适应列、标题），以及几处健壮性修复。"""
+
+    def _db(self, temp, sample_age=110):
+        db = m.open_db(Path(temp) / 'history-v1.db')
+        now = m.time.time()
+        m.save_sample(db, {('up4', '1.1.1.1'): (3 * 1024 ** 3, None)}, now - 3600)
+        m.save_sample(db, {('up4', '2.2.2.2'): (1 * 1024 ** 3, None)}, now - 7200)
+        db.execute("UPDATE clients SET country='美国', city='洛杉矶' WHERE ip='1.1.1.1'")
+        db.execute("UPDATE clients SET country='日本', city='东京' WHERE ip='2.2.2.2'")
+        db.execute("INSERT OR REPLACE INTO metadata VALUES('sample',?)", (str(now - sample_age),))
+        db.commit(); db.close()
+
+    def _run(self, temp, cfg, **kw):
+        out = io.StringIO()
+        with patch.object(m, 'DATA', Path(temp)), contextlib.redirect_stdout(out):
+            m.report(cfg, **kw)
+        return out.getvalue()
+
+    def test_ago_text_and_pct_bar(self):
+        self.assertEqual(m.ago_text(0), '刚刚'); self.assertEqual(m.ago_text(59), '刚刚')
+        self.assertEqual(m.ago_text(60), '1 分钟前'); self.assertEqual(m.ago_text(3599), '59 分钟前')
+        self.assertEqual(m.ago_text(3600), '1 小时前'); self.assertEqual(m.ago_text(86399), '23 小时前')
+        self.assertEqual(m.ago_text(86400), '1 天前'); self.assertEqual(m.ago_text(200000), '2 天前')
+        self.assertEqual(m.pct_bar(0, 100), '░' * 6)
+        self.assertEqual(m.pct_bar(100, 100), '█' * 6)
+        self.assertEqual(m.pct_bar(50, 100), '███░░░')
+        self.assertEqual(m.pct_bar(1, 100000), '█░░░░░')     # 有流量至少亮一格
+        self.assertEqual(m.pct_bar(10, 0), '░' * 6)
+
+    def test_report_shows_share_bar_relative_time_and_freshness(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self._db(temp)
+            text = self._run(temp, {'ports': [443], 'geo': True}, wide=False)
+            self.assertIn('liuliang · 节点流量', text)
+            self.assertIn('数据更新于', text); self.assertIn('分钟前）', text)
+            self.assertIn('█', text); self.assertIn('░', text)
+            self.assertRegex(text, r'1\.1\.1\.1 .*█+░* +75%')     # 3GB / 4GB = 75%
+            self.assertRegex(text, r'2\.2\.2\.2 .*█+░* +25%')
+            self.assertIn('小时前', text)                          # 最后使用是相对时间
+            rows = [l for l in text.splitlines() if l[:1].isdigit() or l.startswith('#') or l.startswith('─')]
+            self.assertTrue(rows); self.assertEqual(len({m.ww(l) for l in rows}), 1)
+            self.assertTrue(all(m.ww(l) <= 80 for l in rows), [m.ww(l) for l in rows])
+
+    def test_title_matches_what_is_counted(self):
+        cases = (
+            ({'ports': [28090], 'web': [28090], 'geo': True}, '网站流量'),
+            ({'ports': [443, 28090], 'web': [28090], 'geo': True}, '节点 + 网站流量'),
+            ({'ports': [443], 'geo': True}, '节点流量'),
+        )
+        for cfg, want in cases:
+            with tempfile.TemporaryDirectory() as temp:
+                self._db(temp)
+                head = self._run(temp, cfg, wide=False).splitlines()[0]
+                self.assertIn(want, head, head)
+                for other in ('网站流量', '节点 + 网站流量', '节点流量'):
+                    if other != want and other not in want and want not in other:
+                        self.assertNotIn(other, head, head)
+
+    def test_narrow_terminal_keeps_rows_fitting(self):
+        class Tty(io.StringIO):
+            def isatty(self): return True
+        with tempfile.TemporaryDirectory() as temp:
+            self._db(temp)
+            out = Tty()
+            cfg = {'ports': [443], 'geo': True, 'billing': 'both', 'reset_day': 1}
+            with patch.object(m, 'DATA', Path(temp)), patch.object(m.sys, 'stdin', io.StringIO()), \
+                 patch.object(m.shutil, 'get_terminal_size', return_value=os.terminal_size((60, 24))), \
+                 contextlib.redirect_stdout(out):
+                m.report(cfg, wide=False)
+            plain = m.ANSI.sub('', out.getvalue())
+            self.assertNotIn('24小时', plain)                    # 窄屏不放 24 小时列
+            self.assertNotIn('░', plain)                         # 也不放占比条，避免挤爆
+            table = [l for l in plain.splitlines() if l.startswith('#') or l[:1].isdigit() or l.startswith('─')]
+            self.assertTrue(table); self.assertTrue(all(m.ww(l) <= 60 for l in table), [m.ww(l) for l in table])
+            self.assertEqual(len({m.ww(l) for l in table}), 1)
+
+    def test_report_geo_lookup_uses_short_timeout_in_terminal(self):
+        class Tty(io.StringIO):
+            def isatty(self): return True
+        calls = []
+        def fake_geo(ip, timeout=2):
+            calls.append((ip, timeout)); return ('美国', '洛杉矶', 'TestISP')
+        with tempfile.TemporaryDirectory() as temp:
+            db = m.open_db(Path(temp) / 'history-v1.db')
+            now = m.time.time()
+            m.save_sample(db, {('up4', '1.1.1.1'): (900 * 1024, None)}, now)
+            db.commit(); db.close()
+            out = Tty()
+            with patch.object(m, 'DATA', Path(temp)), patch.object(m, 'geo_lookup', side_effect=fake_geo), \
+                 patch.object(m.sys, 'stdin', io.StringIO()), \
+                 patch.object(m.shutil, 'get_terminal_size', return_value=__import__('os').terminal_size((120, 24))), \
+                 contextlib.redirect_stdout(out):
+                m.report({'ports': [443], 'geo': True}, wide=False)
+            self.assertEqual(calls, [('1.1.1.1', 1.2)])
+            self.assertIn('美国-洛杉矶', out.getvalue())
+
+    def test_enable_hy_stats_rolls_back_when_restart_fails(self):
+        cfg = self.CFG
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'config.yaml'; path.write_text(cfg)
+            with patch.object(m, 'hy_nodes', return_value=[(30133, 5, path, None)]), \
+                 patch.object(m, 'restart_proxy', return_value='请自己重启一下代理'), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(m.enable_hy_stats([30133], assume_yes=True), 0)
+            self.assertEqual(path.read_text(), cfg)              # 没重启成功：配置改回原样
+            self.assertTrue((Path(temp) / 'config.yaml.liuliang.bak'.replace('.liuliang.bak', '.liuliang-bak')).exists())
+
+    def test_enable_hy_stats_skips_json_and_existing_block(self):
+        with tempfile.TemporaryDirectory() as temp:
+            js = Path(temp) / 'a.yaml'; js.write_text('{"listen": ":30133"}')
+            dup = Path(temp) / 'b.yaml'; dup.write_text('listen: ":30133"\ntrafficStats:\n  listen: [::1]:9999\n')
+            with patch.object(m, 'hy_nodes', side_effect=lambda sel=None: [(30133, 5, js, None), (30134, 6, dup, None)]), \
+                 patch.object(m, 'restart_proxy') as restart, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(m.enable_hy_stats([30133, 30134], assume_yes=True), 0)
+            restart.assert_not_called()
+            self.assertEqual(js.read_text(), '{"listen": ":30133"}')
+            self.assertEqual(dup.read_text().count('trafficStats'), 1)
+
+    def test_service_state_strips_openrc_prefix(self):
+        class Out:
+            def __init__(self, code, text): self.returncode, self.stdout = code, text
+            stderr = ''
+        with patch.object(m, 'systemd_running', return_value=False), patch.object(m.subprocess, 'run', return_value=Out(0, ' * status: started\n')):
+            self.assertEqual(m.service_state(), 'started')
+        with patch.object(m, 'systemd_running', return_value=False), patch.object(m.subprocess, 'run', return_value=Out(1, ' * status: stopped\n')):
+            self.assertEqual(m.service_state(), 'stopped（没在运行）')
+        with patch.object(m, 'systemd_running', return_value=False), patch.object(m.subprocess, 'run', return_value=Out(0, 'active\n')):
+            self.assertEqual(m.service_state(), 'active')
+        with patch.object(m, 'systemd_running', return_value=True), patch.object(m.subprocess, 'run', side_effect=m.subprocess.TimeoutExpired('x', 10)):
+            self.assertEqual(m.service_state(), '未检测到服务状态')
+
+    def test_long_ipv6_is_shortened_outside_wide_view(self):
+        self.assertEqual(m.ip_text('2001:db8:85a3::8a2e:370:7334', False), '2001:db8:85a3::8a2e:..')
+        self.assertEqual(m.ip_text('2001:db8:85a3::8a2e:370:7334', True), '2001:db8:85a3::8a2e:370:7334')
+        self.assertEqual(m.ip_text('2606:4700:4700::1111', False), '2606:4700:4700::1111')     # 不长就不截
+        self.assertEqual(m.ip_text('1.1.1.1', False), '1.1.1.1')
+        self.assertEqual(m.ww(m.ip_text('2001:db8:85a3::8a2e:370:7334', False)), 22)
+
+    def test_own_address_is_not_counted_as_a_visitor(self):
+        counters = {('up4', '10.66.9.54'): (300, 10), ('down4', '10.66.9.54'): (500, 10),
+                    ('up4', '10.91.0.1'): (900, 20)}                      # NAT 网关地址要保留
+        pairs = [('10.66.9.54', 28090, 5), ('10.91.0.1', 28090, 7)]
+        kept, kept_pairs = m.drop_local(counters, pairs, frozenset({'10.66.9.54'}))
+        self.assertEqual(sorted(kept), [('up4', '10.91.0.1')])
+        self.assertEqual(kept_pairs, [('10.91.0.1', 28090, 7)])
+        # 读不到本机地址时（等于不排除）原样返回，和以前一样
+        self.assertEqual(m.drop_local(counters, pairs, frozenset())[0], counters)
+        self.assertEqual(m.drop_local(counters, pairs, None)[1], pairs)
+
+    def test_read_tty_line_keeps_pasted_lines(self):
+        r, w = os.pipe()
+        try:
+            os.write(w, b'first\nsecond\n')
+            self.assertEqual(m._read_tty_line(r, 1), 'first')
+            self.assertEqual(m._read_tty_line(r, 1), 'second')
+            os.close(w); w = -1
+            self.assertEqual(m._read_tty_line(r, 1), '')
+        finally:
+            if w >= 0: os.close(w)
+            os.close(r)
+            m._LINE_PENDING[0] = ''
+
+    CFG = '''listen: ":30133"
+auth:
+  type: password
+  password: placeholder-not-a-real-key
+'''
+
+
 if __name__=='__main__':unittest.main(verbosity=2)

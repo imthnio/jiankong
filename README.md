@@ -6,5 +6,43 @@
 ## 安装（root）
 
 ```sh
-sh -c 'c(){ command -v "$1" >/dev/null 2>&1; }; c curl || c wget || { for pm in "apk add --no-cache" "apt-get install -y" "yum install -y" "dnf install -y"; do b=${pm%% *}; c $b || continue; [ $b = apt-get ] && { apt-get update -qq 2>/dev/null || sudo apt-get update -qq 2>/dev/null; }; $pm curl wget ca-certificates 2>/dev/null || sudo $pm curl wget ca-certificates 2>/dev/null; break; done; c curl || c wget || { echo "装不上 curl / wget，请手动装一个"; exit 1; }; }; ok=""; for u in https://raw.githubusercontent.com/imthnio/vps-lianjie-ip/main/install.sh https://cdn.jsdelivr.net/gh/imthnio/vps-lianjie-ip@main/install.sh; do (wget -qO /tmp/liuliang-install.sh "$u" || curl -fsSL -o /tmp/liuliang-install.sh "$u") 2>/dev/null && [ -s /tmp/liuliang-install.sh ] && head -1 /tmp/liuliang-install.sh | grep -q "^#!/bin/sh" && { ok=1; break; }; rm -f /tmp/liuliang-install.sh; done; [ -n "$ok" ] || { echo "下载 install.sh 失败，请检查网络"; exit 1; }; sh /tmp/liuliang-install.sh'
+sh -c 'c(){ command -v "$1" >/dev/null 2>&1; }; c curl || c wget || { for pm in "apk add --no-cache" "apt-get install -y" "yum install -y" "dnf install -y"; do b=${pm%% *}; c $b || continue; [ $b = apt-get ] && { apt-get update -qq 2>/dev/null || sudo apt-get update -qq 2>/dev/null; }; $pm curl wget ca-certificates 2>/dev/null || sudo $pm curl wget ca-certificates 2>/dev/null; break; done; c curl || c wget || { echo "装不上 curl / wget，请手动装一个"; exit 1; }; }; t=$(mktemp) || exit 1; trap "rm -f \"$t\"" EXIT; ok=""; for u in https://raw.githubusercontent.com/imthnio/jiankong/main/install.sh https://cdn.jsdelivr.net/gh/imthnio/jiankong@main/install.sh; do (wget -qO "$t" "$u" || curl -fsSL -o "$t" "$u") 2>/dev/null && [ -s "$t" ] && head -1 "$t" | grep -q "^#!/bin/sh" && { ok=1; break; }; : > "$t"; done; [ -n "$ok" ] || { echo "下载 install.sh 失败，请检查网络"; exit 1; }; sh "$t"'
 ```
+
+装好后输入 `liuliang` 就能看表格。升级时再运行一次上面的安装命令即可：端口、流量记录和设置都会保留。
+
+
+## 表格怎么看
+
+- **数据更新于**：表格最上面一行写着上次落盘的时间和距今多久（后台每分钟更新一次，刚产生的流量等 1~2 分钟就能看到）。
+- **近 7 天** 一栏里的 `███░░░ 62%` 是占比条：这个 IP 的近 7 天流量占表格合计的比例，格子越满用得越多。
+- **最后使用**：显示成 `刚刚`、`3 分钟前`、`2 小时前` 这样的大白话；加 `--wide` 看具体日期时间。
+- **端口**：这个 IP 连的是本机哪个端口；`-` 表示新连接建立后会自动补上。
+- **节点 / 网站**：机器上既有代理又有网站时，合计行会写出各有几个；`--wide` 宽表里有「类型」列。
+- 默认只显示有流量的 IP；被隐藏的（扫描 IP、小流量、屏蔽名单、Cloudflare 中转）会在表格下方用一行写明，加 `--all` 看全部。
+- 终端太窄（不到 80 列）会自动切到精简表（不显示 24 小时和占比条），表格不会换行错位。
+
+
+## 常用操作
+
+| 想做什么 | 命令 |
+| --- | --- |
+| 看流量表格 | `liuliang` |
+| 宽表（运营商、类型、具体时间） | `liuliang --wide` |
+| 只看网站访客 | `liuliang --web` |
+| 看全部（含被隐藏的） | `liuliang --all` |
+| 看某个 IP 访问了哪些网站 | `liuliang` 后输入序号，或 `liuliang --ip IP` |
+| 屏蔽某个 IP（只在表格里隐藏） | `liuliang --block IP`，解除：`liuliang --unblock IP` |
+| 隐藏 800KB 以下的小流量 | `liuliang --small on`，关闭：`liuliang --small off` |
+| 设置服务商计费方式 | `liuliang --billing` |
+| 设置每月重置日 | `liuliang --reset-day 5` |
+| 设置统计端口范围 | `liuliang --scope` |
+| 打开代理访问日志 | `liuliang --enable-log` |
+| 自检 / 排查问题 | `liuliang --doctor` |
+
+
+## 数据放在哪
+
+- 程序：`/usr/local/lib/liuliang/liuliang.py`，命令入口：`/usr/local/bin/liuliang`
+- 配置：`/etc/liuliang/config.json`；流量记录：`/var/lib/liuliang/history-v1.db`（保留 8 天）
+- 只统计字节数、端口、域名和归属地，不保存上网内容。

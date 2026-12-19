@@ -18,7 +18,7 @@ import threading
 import time
 import unicodedata
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 CONFIG = Path('/etc/liuliang/config.json')
 DATA = Path('/var/lib/liuliang')
 TABLE = 'liuliang_v1'
@@ -392,7 +392,7 @@ def save_sample(c, current, now, reset=False):
     return activity
 
 
-def geo_lookup_fallback(ip):
+def geo_lookup_fallback(ip, timeout=2):
     """ipwho.is 失败或限流时的备用查询接口（ip-api.com 支持 zh-CN 和 ISP）。"""
     import urllib.parse, urllib.request
     clean = lambda s: ''.join(ch for ch in str(s or '') if ch.isprintable())[:60]
@@ -402,7 +402,7 @@ def geo_lookup_fallback(ip):
     ):
         try:
             req = urllib.request.Request(url, headers={'User-Agent': 'liuliang/' + VERSION})
-            with urllib.request.urlopen(req, timeout=3) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 data = json.load(response)
             if 'status' in data:
                 if data.get('status') == 'success':
@@ -422,14 +422,15 @@ def geo_lookup_fallback(ip):
     raise ValueError('归属地查询暂不可用')
 
 
-def geo_lookup(ip):
+def geo_lookup(ip, timeout=2):
     # 用到时才加载网络模块，后台常驻时少占几 MB 内存。
+    # timeout 是单次请求的上限：三个接口依次尝试，最坏约 3×timeout 秒。
     import urllib.parse, urllib.request
     clean = lambda s: ''.join(ch for ch in str(s or '') if ch.isprintable())[:60]
     try:
         url = 'https://ipwho.is/' + urllib.parse.quote(ip, safe=':') + '?fields=success,country,country_code,city,connection.isp&lang=zh-CN'
         req = urllib.request.Request(url, headers={'User-Agent':'liuliang/' + VERSION})
-        with urllib.request.urlopen(req, timeout=3) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             data = json.load(response)
         if not data.get('success'):
             raise ValueError('归属地查询暂不可用')
@@ -438,7 +439,7 @@ def geo_lookup(ip):
         # 存国家中文名（如「英国」），表格里显示成「英国-伦敦」；接口没给中文名时退回两位代码。
         return clean(data.get('country') or data.get('country_code')), clean(data.get('city')), clean(connection.get('isp'))
     except Exception:
-        return geo_lookup_fallback(ip)
+        return geo_lookup_fallback(ip, timeout)
 
 
 def place_name(country, city):
@@ -481,7 +482,10 @@ def scan_ips(c, rows, config, opened, now, hasweb=True):
     # 每个 IP 两个方向的字节（nft 计数里 up=用户发来，down=发给用户）。
     dirs = {}
     for name, ip, n in c.execute('SELECT name,ip,bytes FROM counters'):
-        d = dirs.setdefault(ip, [0, 0]); d[0 if name.startswith('up') else 1] += n if name[:2] in ('up', 'do') else 0
+        if name.startswith('up'):
+            dirs.setdefault(ip, [0, 0])[0] += n
+        elif name.startswith('down'):
+            dirs.setdefault(ip, [0, 0])[1] += n
     cand, bad = [], set()
     for r in rows:
         ip, w = r[0], r[4]
@@ -519,6 +523,13 @@ def short(text, width=10):
     return out
 
 
+def ip_text(ip, wide):
+    """表格「IP」栏：宽表完整显示；默认表里过长的 IPv6 只留前 20 格加 ..（通常是 /64 前缀，够认出是哪个用户），
+    免得一行被撑到 90 多列、在 80 列的窗口里折行。完整地址用 liuliang --wide 看。"""
+    text = str(ip)
+    return text if wide or ':' not in text else short(text, 22)
+
+
 def port_text(ports):
     """表格「端口」栏：46099，或 46099,46762；超过 2 个只显示前两个加数量（46099,46762+1），表格不被撑宽。"""
     ports = sorted(set(ports or []))
@@ -527,6 +538,21 @@ def port_text(ports):
     if len(ports) <= 2:
         return ','.join(map(str, ports))
     return ','.join(map(str, ports[:2])) + '+%d' % (len(ports) - 2)
+
+
+def drop_local(counters, pairs, local):
+    """把本机地址从 nft 计数和端口记录里去掉，返回 (计数, 端口记录)。
+
+    本机自己连自己时（比如本机反向代理把请求转给绑定在内网地址上的节点，或者自己在机器上
+    curl 自己的服务端口），nft 的 input/output 链会把它当成一次来访：表格里多出一行本机 IP。
+    抓包和连接采样那边早就用本机地址排除了，这里补上 nft 这条路径。
+    NAT 小鸡的网关地址是另一个内网地址，不受影响。
+    """
+    if not local:
+        return counters, pairs
+    kept = {key: value for key, value in counters.items() if key[1] not in local}
+    kept_pairs = [pair for pair in pairs or () if pair[0] not in local]
+    return kept, kept_pairs
 
 
 def collect(config, sniffer=None, sites=None):
@@ -540,18 +566,21 @@ def collect(config, sniffer=None, sites=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         recreated = ensure_table()
         doc = json.loads(run(['nft','-j','list','table','inet',TABLE], capture_output=True).stdout)
-        current = parse_counters(doc)
+        # 本机自己连自己不算访客（比如本机反向代理把请求转给绑定在内网地址上的节点）。
+        current, port_pairs = drop_local(parse_counters(doc), parse_nft_ports(doc), local_ips())
         # 表格「端口」栏：这一分钟的连接快照里，这个 IP 连的是哪个本机端口。
         flows = read_flow_snapshot(config['ports'], port_sources())
         now = time.time()
         c = open_db()
         try:
-            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            boot = boot_id()
             last_boot = c.execute("SELECT value FROM metadata WHERE key='boot'").fetchone()
-            delta_map = save_sample(c, current, now, recreated or not last_boot or last_boot[0] != boot)
+            # 读不到开机编号时（''）不能当成本次换了开机：否则每秒都会把计数当重置、重复计入。
+            reset = recreated or not last_boot or (bool(boot) and last_boot[0] != boot)
+            delta_map = save_sample(c, current, now, reset)
             if sites is not None:
                 sites.feed_ip_deltas(delta_map, now)
-            record_nft_ports(c, parse_nft_ports(doc), now)
+            record_nft_ports(c, port_pairs, now)
             record_ports(c, flows, now)
             save_realip(c, sniffer, now)
             take_pending(c, now)
@@ -571,15 +600,20 @@ def collect(config, sniffer=None, sites=None):
 
 def geo_resolve():
     now = time.time()
+    # 归属地查询是联网的：给这一轮设一个时间预算，接口慢的时候先停，剩下的下一轮再查，
+    # 不让它把每分钟一次的采样拖成好几分钟。
+    deadline = time.time() + 8
     c = open_db()
     try:
         for ip, in c.execute('SELECT ip FROM clients WHERE geo_due<=? ORDER BY last_seen DESC LIMIT 10', (now,)).fetchall():
+            if time.time() > deadline:
+                break
             if ip.startswith(HY_PREFIX):   # hy2 按用户记的流量，没有 IP
                 c.execute("UPDATE clients SET country='',city='hy2节点',geo_due=? WHERE ip=?", (now + 30 * 86400, ip)); c.commit(); continue
             if is_nat_ip(ip):   # 内网地址查不到归属地，不浪费网络
                 c.execute("UPDATE clients SET country='',city='内网',geo_due=? WHERE ip=?", (now + 30 * 86400, ip)); c.commit(); continue
             try:
-                country, city, isp = geo_lookup(ip)
+                country, city, isp = geo_lookup(ip, timeout=1.5)
                 c.execute('UPDATE clients SET country=?,city=?,isp=?,geo_due=? WHERE ip=?', (country,city,isp,now+30*86400,ip))
             except Exception:
                 c.execute('UPDATE clients SET geo_due=? WHERE ip=?', (now+86400,ip))
@@ -814,11 +848,11 @@ def load_config():
     try:
         data = json.loads(CONFIG.read_text())
     except FileNotFoundError:
-        raise RuntimeError('还没有安装 liuliang（找不到 %s），请先运行一键安装' % CONFIG)
+        raise RuntimeError('还没有安装 liuliang（找不到 %s），请先运行一键安装' % CONFIG) from None
     except PermissionError:
-        raise RuntimeError('请使用 root 运行 liuliang')
+        raise RuntimeError('请使用 root 运行 liuliang') from None
     except ValueError:
-        raise RuntimeError('配置文件 %s 损坏了，重跑一键安装即可修复（流量记录会保留）' % CONFIG)
+        raise RuntimeError('配置文件 %s 损坏了，重跑一键安装即可修复（流量记录会保留）' % CONFIG) from None
     if not isinstance(data, dict) or not data.get('ports'):
         raise RuntimeError('配置文件 %s 里没有端口，重跑一键安装即可修复（流量记录会保留）' % CONFIG)
     return data
@@ -826,11 +860,22 @@ def load_config():
 
 def write_config(config):
     """先写临时文件再改名。直接覆盖写的那一瞬间文件是空的/半截的，
-    后台或另一个 liuliang 命令正好在读就会报错；写到一半断电还会把配置弄丢。"""
-    tmp = CONFIG.with_name(CONFIG.name + '.tmp')
-    tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2) + '\n')
-    tmp.chmod(0o600)
-    os.replace(str(tmp), str(CONFIG))
+    后台或另一个 liuliang 命令正好在读就会报错；写到一半断电还会把配置弄丢。
+    临时文件名带进程号：两个 liuliang 命令同时保存（后台并入新端口 + 用户改设置）
+    不会抢同一个临时文件而报「找不到文件」。"""
+    tmp = CONFIG.with_name('%s.%d.tmp' % (CONFIG.name, os.getpid()))
+    try:
+        with open(tmp, 'w') as handle:
+            handle.write(json.dumps(config, ensure_ascii=False, indent=2) + '\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.chmod(0o600)
+        os.replace(str(tmp), str(CONFIG))
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def saved_config():
@@ -1783,8 +1828,17 @@ def enable_hy_stats(selected, assume_yes=False):
             return 0
     done = 0
     for port, pid, path in todo:
+        original = None
         try:
             text = path.read_text()
+            # 配置文件是 JSON、或者已经有 trafficStats 但读不出 listen：直接追加会写坏配置，
+            # 节点重启会失败甚至起不来，交给用户手动处理。
+            if text.lstrip().startswith('{'):
+                print('  hy2 节点 %d 没打开：配置文件是 JSON 格式，请手动加上 trafficStats 后重启节点' % port)
+                continue
+            if re.search(r'^trafficStats[ \t]*:', text, re.M):
+                print('  hy2 节点 %d 没打开：配置里已有 trafficStats 但读不到 listen，请手动检查' % port)
+                continue
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.bind(('127.0.0.1', 0))
                 free = s.getsockname()[1]
@@ -1792,14 +1846,22 @@ def enable_hy_stats(selected, assume_yes=False):
             if not backup.exists():
                 shutil.copy2(str(path), str(backup))
             block = '\n# liuliang：流量统计接口，只在本机，按用户报告收发字节\ntrafficStats:\n  listen: 127.0.0.1:%d\n  secret: %s\n' % (free, secrets.token_hex(16))
+            original = text
             path.write_text(text.rstrip('\n') + '\n' + block)
             why = restart_proxy(pid, 'hysteria', path)
             if why:
-                print('  hy2 节点 %d：%s' % (port, why))
+                # 节点没重启成功：把配置还原，免得留下「配置改了、进程还是旧的」的半截状态。
+                path.write_text(original)
+                print('  hy2 节点 %d：%s（配置已还原）' % (port, why))
             else:
                 print('  hy2 节点 %d：已打开流量统计（原配置备份在 %s）' % (port, backup))
-            done += 1
+                done += 1
         except Exception as exc:
+            if original is not None:
+                try:
+                    path.write_text(original)
+                except OSError:
+                    pass
             print('  hy2 节点 %d 没打开：%s' % (port, exc))
     return done
 
@@ -4009,7 +4071,7 @@ start_pre() { /usr/bin/python3 /usr/local/lib/liuliang/liuliang.py --once; }
         if clear_legacy_block_table():
             print('已清理旧版的防火墙屏蔽规则（屏蔽现在只隐藏显示，不拦连接）')
     except (OSError, subprocess.CalledProcessError) as exc:
-        print('旧版防火墙屏蔽规则没清掉，手动清一下：nft delete table inet ' + BLOCK_TABLE, file=sys.stderr)
+        print('旧版防火墙屏蔽规则没清掉，手动清一下：nft delete table inet ' + BLOCK_TABLE + '（' + str(exc) + '）', file=sys.stderr)
     if sites:
         sources, notes = site_sources(access_logs)
         print('访问的应用/网站：已开启（读代理访问日志，只记域名和流量，不记网址和内容；--sites no 关闭）')
@@ -4063,11 +4125,14 @@ def service_state():
     else:
         cmd = ['rc-service', 'liuliang', 'status']
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True)
-    except OSError:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
         return '未检测到服务状态'
     text = (out.stdout or out.stderr).strip().splitlines()
-    return (text[-1] if text else '') + ('' if out.returncode == 0 else '（没在运行）')
+    state = (text[-1] if text else '').strip()
+    # OpenRC 会输出「 * status: started」，前面的星号和 status: 是它自己的格式，去掉更清爽。
+    state = re.sub(r'^\*?\s*status:\s*', '', state).strip()
+    return (state or '未知') + ('' if out.returncode == 0 else '（没在运行）')
 
 
 def log_summary(found, nbad, ok):
@@ -4106,7 +4171,7 @@ def doctor():
         diag = config.get('diag') or {}
         if diag.get('udp') == 'conntrack' and not (conntrack_text() or '').strip():
             print(ok(False) + ' conntrack 一条连接都没有，UDP（hy2/tuic）数不到：重跑一键安装会换成别的办法')
-        for port, pid, path, stats in hy_nodes(set(config['ports'])):
+        for port, _pid, path, stats in hy_nodes(set(config['ports'])):
             if diag.get('udp') != 'hysteria':
                 break
             good = False
@@ -4289,6 +4354,33 @@ def sz(n):
     return f'{v:.0f} {q}' if q == 'B' or v >= 10 else f'{v:.1f} {q}'
 
 
+def ago_text(seconds):
+    """把「距今多少秒」说成大白话：刚刚 / 12 分钟前 / 3 小时前 / 2 天前。"""
+    seconds = int(max(0, seconds or 0))
+    if seconds < 60:
+        return '刚刚'
+    if seconds < 3600:
+        return '%d 分钟前' % (seconds // 60)
+    if seconds < 86400:
+        return '%d 小时前' % (seconds // 3600)
+    return '%d 天前' % (seconds // 86400)
+
+
+def pct_bar(part, whole, width=6):
+    """流量占比条（默认 6 格）：有流量就至少亮一格，流量为 0 时全暗。"""
+    try:
+        ratio = float(part) / float(whole) if whole and whole > 0 else 0.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        ratio = 0.0
+    ratio = min(max(ratio, 0.0), 1.0)
+    filled = int(round(ratio * width))
+    if part > 0 and filled == 0 and whole and whole > 0:
+        filled = 1
+    if part <= 0 or not whole or whole <= 0:
+        filled = 0
+    return '█' * filled + '░' * (width - filled)
+
+
 def tip(t):
     s = t.strip()
     if s.startswith('网卡'):
@@ -4338,9 +4430,18 @@ def diff(c, ip, a, b, col='bytes'):
 def report(config, web_only=False, show_all=False, wide=False):
     DB = str(DATA / 'history-v1.db')
     now = time.time()
-    title = 'liuliang · 网站访客（近7天）' if web_only else 'liuliang · 节点流量（近7天）'
-    ports_str = ', '.join(map(str, config.get('ports') or []))
-    print(col(title, B, C) + ('  ' + col('端口: ' + ports_str, D) if ports_str else ''))
+    ports = config.get('ports') or []
+    web_ports = set(config.get('web') or [])
+    if web_only:
+        title = 'liuliang · 网站访客（近7天）'
+    elif web_ports and web_ports >= set(ports):
+        title = 'liuliang · 网站流量（近7天）'
+    elif web_ports & set(ports):
+        title = 'liuliang · 节点 + 网站流量（近7天）'
+    else:
+        title = 'liuliang · 节点流量（近7天）'
+    ports_str = ', '.join(map(str, ports))
+    print(col(title, B, C) + ('  ' + col('端口: ' + short(ports_str, 48), D) if ports_str else ''))
     if not os.path.exists(DB):
         if DATA.exists() and not os.access(str(DATA), os.R_OK | os.X_OK):
             print('无法读取流量数据，请使用 root 运行：liuliang')
@@ -4355,6 +4456,14 @@ def report(config, web_only=False, show_all=False, wide=False):
         cols = [r[1] for r in c.execute('PRAGMA table_info(clients)')]
         sel = 'ip,country,city,isp,last_seen' if 'isp' in cols else 'ip,country,city,last_seen'
         tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+        if 'metadata' in tables:
+            got = c.execute("SELECT value FROM metadata WHERE key='sample'").fetchone()
+            try:
+                stamp = float(got[0]) if got else 0
+            except (TypeError, ValueError):
+                stamp = 0
+            if stamp > 0:
+                print(col('数据更新于 %s（%s）' % (datetime.fromtimestamp(stamp, Z).strftime('%m-%d %H:%M'), ago_text(now - stamp)), D))
         opened = dict(c.execute('select ip,max(last) from sites where ts>? and hits>0 group by ip', (now - 604800,))) if ('sites' in tables and not web_only) else {}
         portmap = {}
         if 'ip_ports' in tables:
@@ -4369,9 +4478,14 @@ def report(config, web_only=False, show_all=False, wide=False):
                           and not str(rec[0]).startswith(HY_PREFIX) and not is_nat_ip(rec[0]) and not is_cloudflare(rec[0])]
             if unresolved:
                 resolved_map = {}
-                for uip in unresolved[:5]:
+                # 打开表格时顺手补查几个还没归属地的 IP：最多 2.5 秒，接口慢就先不等，
+                # 剩下的后台每分钟会自己补上（以前最坏会卡住 45 秒才出表格）。
+                deadline = time.time() + 2.5
+                for uip in unresolved[:3]:
+                    if time.time() > deadline:
+                        break
                     try:
-                        uco, uci, uisp = geo_lookup(uip)
+                        uco, uci, uisp = geo_lookup(uip, timeout=1.2)
                         resolved_map[uip] = (uco, uci, uisp)
                         c.execute('UPDATE clients SET country=?,city=?,isp=?,geo_due=? WHERE ip=?',
                                   (uco, uci, uisp, now + 30 * 86400, uip))
@@ -4380,9 +4494,7 @@ def report(config, web_only=False, show_all=False, wide=False):
                 if resolved_map:
                     c.commit()
                     raw_clients = [
-                        (rec[0], resolved_map[rec[0]][0], resolved_map[rec[0]][1], resolved_map[rec[0]][2], rec[-1])
-                        if rec[0] in resolved_map and len(rec) == 5 else
-                        ((rec[0], resolved_map[rec[0]][0], resolved_map[rec[0]][1], rec[-1]) if rec[0] in resolved_map else rec)
+                        (rec[0],) + resolved_map[rec[0]] + (rec[-1],) if rec[0] in resolved_map else rec
                         for rec in raw_clients
                     ]
         for rec in raw_clients:
@@ -4407,7 +4519,6 @@ def report(config, web_only=False, show_all=False, wide=False):
             elif not show_all and not limit and not w - wb > 0 and wb < WEB_MIN_BYTES:
                 continue
             kind = 'CF节点' if cf else '+'.join(k for k, ok in (('节点', w - wb >= WEB_MIN_BYTES), ('网站', wb >= WEB_MIN_BYTES or (web_only and wb > 0))) if ok) or ('网站' if wb > 0 and wb >= w - wb else '节点')
-            mark = '' if web_only or opened.get(ip) else '*'
             ls = max(float(opened.get(ip) or 0), float(ls))
             age = max(0, now - float(ls))
             place = place_name(co, ci) or ('Cloudflare' if cf else ('内网' if is_nat_ip(ip) else '-'))
@@ -4420,13 +4531,12 @@ def report(config, web_only=False, show_all=False, wide=False):
                 place = names.get(int(port)) if port.isdigit() else ''
                 place = place or 'hy2 节点'
                 net = '-'
-                mark = ''
                 plist = [int(port)] if port.isdigit() else []
             elif not plist and single_port is not None and not web_only:
                 plist = [single_port]
             if bnets and blocked_match(ip, bnets):
                 bset.add(ip)
-            rows.append((ip, net, place, d, w, ls, age, kind, mark, plist))
+            rows.append((ip, net, place, d, w, ls, age, kind, plist))
         # 按最后使用时间从新到旧排序，同时间再按 7 天流量从高到低。
         rows.sort(key=lambda r: (-float(r[5]), -r[4]))
         scanhidden = 0
@@ -4465,7 +4575,7 @@ def report(config, web_only=False, show_all=False, wide=False):
         natips = [r[0] for r in rows if is_nat_ip(r[0])]
         if natips and len(natips) * 2 >= len(rows):
             notes.append('提示: 检测到 NAT 网关地址（%s），真实来源 IP 已被网关替换，仅能统计总流量' % '、'.join(natips[:2]))
-        if rows and not any(r[9] for r in rows):
+        if rows and not any(r[8] for r in rows):
             notes.append('提示: 端口信息将在新连接建立后自动记录')
         if bset and show_all:
             notes.append('提示: [封] 为已屏蔽 IP（解除屏蔽: liuliang --unblock IP）')
@@ -4480,7 +4590,7 @@ def report(config, web_only=False, show_all=False, wide=False):
             if not web_only and not cfhidden and not scanhidden and not blockedhidden:
                 for t in port_notes(config['ports']):
                     print(col('注意: ' + t, Y))
-                for t in ('可能原因:', '  1. 暂无连接（使用节点后约 1~2 分钟显示）', '  2. 端口未加入统计或后台未运行: liuliang --doctor'):
+                for t in ('可能原因:', '  1. 暂无连接（有新访问后约 1~2 分钟显示）', '  2. 端口未加入统计或后台未运行: liuliang --doctor'):
                     print(col(t, D))
             for t in billing_lines(config, c, now):
                 print(tip(t))
@@ -4489,31 +4599,43 @@ def report(config, web_only=False, show_all=False, wide=False):
             return
         hyonly = all(r[0].startswith(HY_PREFIX) for r in rows)
         showkind = (not web_only) and any(r[7] != '节点' for r in rows)
-        narrow_tty = (not wide) and sys.stdout.isatty() and shutil.get_terminal_size((80, 24)).columns < 66
+        # 终端宽度：够宽显示标准表（7 天流量后面带占比条）；太窄时不带 24 小时和占比条；--wide 显示全部。
+        cols = shutil.get_terminal_size((80, 24)).columns if sys.stdout.isatty() else 120
+        narrow = (not wide) and sys.stdout.isatty() and cols < 80
+        total7 = sum(r[4] for r in rows if r[7] != 'CF节点') or 0
         if hyonly:
-            if narrow_tty:
-                headers = ['#', '端口', '节点名称', '7天', '最后使用']
+            if narrow:
+                headers = ['#', '端口', '节点名称', '近7天', '最后使用']
                 aligns = ['r', 'l', 'l', 'r', 'l']
             else:
-                headers = ['#', '端口', '节点名称', '24小时', '7天', '最后使用']
+                headers = ['#', '端口', '节点名称', '近24小时', '近7天', '最后使用']
                 aligns = ['r', 'l', 'l', 'r', 'r', 'l']
         else:
             if wide:
-                headers = ['#', '端口', 'IP', '城市', '运营商', '24小时', '7天', '最后使用'] + (['类型'] if showkind else [])
+                headers = ['#', '端口', 'IP', '城市', '运营商', '近24小时', '近7天', '最后使用'] + (['类型'] if showkind else [])
                 aligns = ['r', 'l', 'l', 'l', 'l', 'r', 'r', 'l'] + (['l'] if showkind else [])
-            elif narrow_tty:
-                headers = ['#', '端口', 'IP', '城市', '7天', '最后使用']
+            elif narrow:
+                headers = ['#', '端口', 'IP', '城市', '近7天', '最后使用']
                 aligns = ['r', 'l', 'l', 'l', 'r', 'l']
             else:
-                headers = ['#', '端口', 'IP', '城市', '24小时', '7天', '最后使用']
+                headers = ['#', '端口', 'IP', '城市', '近24小时', '近7天', '最后使用']
                 aligns = ['r', 'l', 'l', 'l', 'r', 'r', 'l']
         trows = []
         tstyles = []
-        for idx, (ip, net, pl, d, w, ls, age, kind, mark, plist) in enumerate(rows, 1):
+        for idx, (ip, net, pl, d, w, ls, age, kind, plist) in enumerate(rows, 1):
             ptxt = port_text(plist)
-            ip_label = (hy_show(ip) if ip.startswith(HY_PREFIX) else ip) + (' [封]' if ip in bset else '')
-            city_txt = short(pl, 20 if wide else (12 if narrow_tty else 16))
-            ts_txt = datetime.fromtimestamp(ls, Z).strftime('%m-%d %H:%M')
+            ip_label = (hy_show(ip) if ip.startswith(HY_PREFIX) else ip_text(ip, wide)) + (' [封]' if ip in bset else '')
+            city_txt = short(pl, 16 if wide else 12)
+            # 宽表保留具体时间（方便对日志）；默认表用「3 分钟前」这种大白话，一眼看出谁刚用过。
+            if wide:
+                ts_txt = datetime.fromtimestamp(ls, Z).strftime('%m-%d %H:%M') if ls > 0 else '-'
+            else:
+                ts_txt = ago_text(age) if ls > 0 else '-'
+            if narrow:
+                week_txt = sz(w)
+            else:
+                pct = int(round(max(0, w) * 100.0 / total7)) if total7 > 0 else 0
+                week_txt = '%s %s %3d%%' % (sz(w), pct_bar(w, total7), pct)
             dim_row = (d <= 0 and w <= 0) or kind == 'CF节点'
             st_num = [D, X] if dim_row else [D]
             st_port = [D, X] if dim_row else ([C] if ptxt != '-' else [D])
@@ -4525,29 +4647,38 @@ def report(config, web_only=False, show_all=False, wide=False):
             st_ts = [D, X] if dim_row else ([G] if age <= 3600 else ([D] if age > 259200 else []))
             st_kind = [D, X] if dim_row else [D]
             if hyonly:
-                if narrow_tty:
-                    trows.append([str(idx), ptxt, city_txt, sz(w), ts_txt])
+                if narrow:
+                    trows.append([str(idx), ptxt, city_txt, week_txt, ts_txt])
                     tstyles.append([st_num, st_port, st_ip, st_w, st_ts])
                 else:
-                    trows.append([str(idx), ptxt, city_txt, sz(d), sz(w), ts_txt])
+                    trows.append([str(idx), ptxt, city_txt, sz(d), week_txt, ts_txt])
                     tstyles.append([st_num, st_port, st_ip, st_d, st_w, st_ts])
             else:
                 if wide:
-                    row_v = [str(idx), ptxt, ip_label, city_txt, short(net, 12), sz(d), sz(w), ts_txt] + ([kind] if showkind else [])
+                    row_v = [str(idx), ptxt, ip_label, city_txt, short(net, 16), sz(d), week_txt, ts_txt] + ([kind] if showkind else [])
                     row_s = [st_num, st_port, st_ip, st_city, st_net, st_d, st_w, st_ts] + ([st_kind] if showkind else [])
                     trows.append(row_v)
                     tstyles.append(row_s)
-                elif narrow_tty:
-                    trows.append([str(idx), ptxt, ip_label, city_txt, sz(w), ts_txt])
+                elif narrow:
+                    trows.append([str(idx), ptxt, ip_label, city_txt, week_txt, ts_txt])
                     tstyles.append([st_num, st_port, st_ip, st_city, st_w, st_ts])
                 else:
-                    trows.append([str(idx), ptxt, ip_label, city_txt, sz(d), sz(w), ts_txt])
+                    trows.append([str(idx), ptxt, ip_label, city_txt, sz(d), week_txt, ts_txt])
                     tstyles.append([st_num, st_port, st_ip, st_city, st_d, st_w, st_ts])
         fmt_table(headers, trows, aligns, tstyles)
         real = [r for r in rows if r[7] != 'CF节点']
         unit = '个节点' if real and all(r[0].startswith(HY_PREFIX) for r in real) else '个 IP'
-        print(col('合计  %d %s  │  24小时 %s  │  7天 %s' % (
-            len(real), unit, sz(sum(r[3] for r in real)), sz(sum(r[4] for r in real))), B))
+        extra = ''
+        if showkind and not hyonly and real and not narrow:
+            sites_n = sum(1 for r in real if '网站' in r[7])
+            if 0 < sites_n < len(real):
+                extra = '  ·  节点 %d · 网站 %d' % (len(real) - sites_n, sites_n)
+        if narrow:
+            summary = '合计  %d %s  │  近7天 %s' % (len(real), unit, sz(sum(r[4] for r in real)))
+        else:
+            summary = '合计  %d %s%s  │  近24小时 %s  │  近7天 %s' % (
+                len(real), unit, extra, sz(sum(r[3] for r in real)), sz(sum(r[4] for r in real)))
+        print(col(summary, B))
         for t in billing_lines(config, c, now):
             print(tip(t))
         if notes:
@@ -4563,10 +4694,51 @@ def report(config, web_only=False, show_all=False, wide=False):
 
 # 表格下面等输入序号时，10 分钟没人输入就自动退出。
 CHOOSE_IDLE = 600
+# 终端上一次粘贴多行时多出来的行暂存在这里，下一次 read_line 直接取，不会卡住等回车。
+_LINE_PENDING = ['']
+
+
+def _read_tty_line(fd, timeout):
+    """从终端原始读一行（绕过 Python 文本缓冲）。超时返回 None，EOF 返回空串。"""
+    pending = _LINE_PENDING[0]
+    if '\n' in pending:
+        line, _LINE_PENDING[0] = pending.split('\n', 1)
+        return line
+    buf, _LINE_PENDING[0] = pending, ''
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], timeout)
+        except (OSError, ValueError):
+            ready = [fd]
+        if not ready:
+            _LINE_PENDING[0] = buf
+            return None
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            return ''
+        if not chunk:
+            return buf if buf else ''
+        buf += chunk.decode('utf-8', 'replace')
+        if '\n' in buf:
+            line, _LINE_PENDING[0] = buf.split('\n', 1)
+            return line
 
 
 def read_line(prompt, timeout=CHOOSE_IDLE):
     sys.stdout.write(prompt); sys.stdout.flush()
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None and sys.stdin.isatty():
+        line = _read_tty_line(fd, timeout)
+        if line is None:
+            print('\n（%d 分钟没有输入，已退出）' % (timeout // 60))
+            raise EOFError
+        if line == '':
+            raise EOFError
+        return line + '\n'
     try:
         ready, _, _ = select.select([sys.stdin], [], [], timeout)
     except (OSError, ValueError):
@@ -4584,7 +4756,7 @@ def choose_ip(config, picks, show_all=False, wide=False):
     offered = False
     while True:
         try:
-            text = read_line('\n操作: 输入序号/IP 查访问网站 · b序号 屏蔽 · u序号 解封 · 回车退出 > ').strip()
+            text = read_line('\n操作：输入序号/IP 查看网站明细 · 屏蔽 b序号 · 解封 u序号 · 回车退出 > ').strip()
         except (EOFError, KeyboardInterrupt, OSError):
             print()
             return
