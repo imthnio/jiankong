@@ -190,7 +190,7 @@ import threading
 import time
 import unicodedata
 
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 CONFIG = Path('/etc/liuliang/config.json')
 DATA = Path('/var/lib/liuliang')
 TABLE = 'liuliang_v1'
@@ -4440,6 +4440,7 @@ def main():
     parser.add_argument('--block', help='屏蔽一个 IP 或网段，如 1.2.3.4 或 1.2.3.0/24（以后表格里不再显示，不影响实际连接）')
     parser.add_argument('--unblock', help='解除屏蔽：liuliang --unblock IP')
     parser.add_argument('--blocked', action='store_true', help='列出已屏蔽的 IP')
+    parser.add_argument('--serve', nargs='?', const=8787, type=int, metavar='PORT', help='启动网页控制台：只监听本机 127.0.0.1（默认端口 8787），远程 VPS 用 SSH 端口转发访问')
     parser.add_argument('--log', choices=['yes','no'], help='高级：安装时是否自动打开代理访问日志（默认打开，内存<48MB 默认不开）')
     parser.add_argument('--enable-log', action='store_true', help='自动打开 Xray / sing-box / Hysteria2 的访问日志（看不到访问的网站时用）')
     parser.add_argument('-y', '--yes', action='store_true', help=argparse.SUPPRESS)
@@ -4471,6 +4472,8 @@ def main():
         set_block(args.unblock, unblock=True, assume_yes=args.yes); return
     if args.blocked:
         list_blocked(); return
+    if args.serve is not None:
+        serve(args.serve); return
     config = load_config()
     if args.once:
         collect(config)
@@ -5153,6 +5156,3284 @@ def site_report(ip, config=None, show_all=False, wide=False):
     if rest:
         print(col('查看全部: liuliang --ip %s --all' % ip, D))
     return False
+
+
+# ===== 网页控制台（liuliang --serve）：数据组装 + 本地 HTTP 服务 =====
+# 只读为主：读取和终端表格同一份 history-v1.db / config.json，口径与 report()/site_report() 一致；
+# 唯一的写操作是屏蔽/解封（写回 config.json 的 blocked，和 liuliang --block 完全同一份名单）。
+WEB_DEFAULT_PORT = 8787
+
+
+def _web_stamp(ts):
+    return datetime.fromtimestamp(ts, Z).strftime('%m-%d %H:%M')
+
+
+def web_billing(config, c, now):
+    """整块网卡用量（对账口径），字段与终端 billing_lines() 相同。没有网卡数据时返回 None。"""
+    d = nic_usage(c, now - 86400, now)
+    w = nic_usage(c, now - 604800, now)
+    a, b = cycle_bounds(now, config.get('reset_day', 1))
+    cyc = nic_usage(c, a, now)
+    if not any(d + w + cyc):
+        return None
+    mode = config.get('billing', 'both')
+    try:
+        first = c.execute('SELECT min(ts) FROM traffic').fetchone()[0]
+    except sqlite3.OperationalError:
+        first = None
+    since_note = ('%s 起记' % _web_stamp(first)) if (first and first > now - 604800 + 3600) else ''
+    fig = lambda pair: {k: billing_figure(k, pair[0], pair[1]) for k in ('both', 'out', 'max')}
+    return {
+        'span': '%s~%s' % (datetime.fromtimestamp(a, Z).strftime('%m-%d'), datetime.fromtimestamp(b - 1, Z).strftime('%m-%d')),
+        'mode': mode if mode in ('both', 'out', 'max') else 'all',
+        'cycle': fig(cyc), 'day': fig(d), 'week': fig(w), 'since_note': since_note,
+        'cycle_start': a, 'cycle_end': b,
+    }
+
+
+def web_overview(config, web_only=False, show_all=False, now=None):
+    """网页控制台「流量总览」数据：筛选、排序、隐藏项、提示、合计都与终端表格 report() 一致。"""
+    DB = str(DATA / 'history-v1.db')
+    now = time.time() if now is None else float(now)
+    ports = config.get('ports') or []
+    web_ports = set(config.get('web') or [])
+    if web_only:
+        title = '网站访客'
+    elif web_ports and web_ports >= set(ports):
+        title = '网站流量'
+    elif web_ports & set(ports):
+        title = '节点 + 网站流量'
+    else:
+        title = '节点流量'
+    blocked_cfg = list(config.get('blocked') or [])
+    out = {
+        'title': title, 'version': VERSION, 'now': now,
+        'scope': {'ports': list(ports), 'web_ports': sorted(web_ports), 'web_only': bool(web_only), 'show_all': bool(show_all)},
+        'config': {
+            'reset_day': int(config.get('reset_day') or 1),
+            'billing': config.get('billing', 'both'),
+            'small_kb': int(config.get('min_kb', MIN_TRAFFIC_BYTES // 1024) or 0),
+            'geo': bool(config.get('geo', True)),
+            'sites': bool(config.get('sites', True)),
+            'blocked': blocked_cfg,
+        },
+        'state': 'ok', 'message': '', 'updated': None,
+        'rows': [], 'share_total': 0, 'totals': None,
+        'hidden': {'scan': 0, 'blocked': 0, 'small': 0, 'cf': 0, 'parts': [], 'text': ''},
+        'notes': [], 'billing': None, 'empty': None,
+        'blocked_list': [{'target': t, 'place': '', 'network': '/' in str(t)} for t in blocked_cfg],
+    }
+    if not os.path.exists(DB):
+        if DATA.exists() and not os.access(str(DATA), os.R_OK | os.X_OK):
+            out['state'] = 'unreadable'
+            out['message'] = '无法读取流量数据，请使用 root 运行：liuliang'
+        else:
+            out['state'] = 'no-db'
+            out['message'] = '(暂无流量数据库记录)'
+        return out
+    limit = out['config']['small_kb'] * 1024
+    c = sqlite3.connect(DB, timeout=30)
+    rows = []
+    cfhidden = 0
+    smallhidden = 0
+    names = None
+    try:
+        tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+        if 'metadata' in tables:
+            got = c.execute("SELECT value FROM metadata WHERE key='sample'").fetchone()
+            try:
+                stamp = float(got[0]) if got else 0
+            except (TypeError, ValueError):
+                stamp = 0
+            if stamp > 0:
+                out['updated'] = {'ts': stamp, 'stamp': _web_stamp(stamp), 'age': max(0.0, now - stamp), 'stale': (now - stamp) > GAP}
+        # 屏蔽名单附上能认出来的位置（和 liuliang --blocked 一样）。
+        try:
+            places = {ip: place_name(co, ci) for ip, co, ci in c.execute('select ip,country,city from clients')}
+        except sqlite3.Error:
+            places = {}
+        out['blocked_list'] = [{'target': t, 'place': places.get(t, ''), 'network': '/' in str(t)} for t in blocked_cfg]
+        hasweb = 'web' in [r[1] for r in c.execute('PRAGMA table_info(traffic)')]
+        cols = [r[1] for r in c.execute('PRAGMA table_info(clients)')]
+        sel = 'ip,country,city,isp,last_seen' if 'isp' in cols else 'ip,country,city,last_seen'
+        opened = dict(c.execute('select ip,max(last) from sites where ts>? and hits>0 group by ip', (now - 604800,))) if ('sites' in tables and not web_only) else {}
+        portmap = {}
+        if 'ip_ports' in tables:
+            for pip, pport in c.execute('select ip,port from ip_ports where last_seen>?', (now - 604800,)):
+                portmap.setdefault(pip, set()).add(pport)
+        bnets = blocked_networks(blocked_cfg)
+        bset = set()
+        single_port = ports[0] if len(ports) == 1 else None
+        raw_clients = list(c.execute('select %s from clients where last_seen>=? order by last_seen desc' % sel, (now - 604800,)))
+        for rec in raw_clients:
+            ip, co, ci = rec[0], rec[1], rec[2]
+            isp, ls = (rec[3], rec[4]) if len(rec) == 5 else ('', rec[3])
+            d = diff(c, ip, now - 86400, now)
+            w = diff(c, ip, now - 604800, now)
+            wb = diff(c, ip, now - 604800, now, 'web') if hasweb else 0
+            cf = is_cloudflare(ip) and wb > 0 and w - wb < WEB_MIN_BYTES
+            if cf and not show_all:
+                if w > 0:
+                    cfhidden += 1
+                continue
+            if web_only:
+                if wb <= 0:
+                    continue
+                d = diff(c, ip, now - 86400, now, 'web') if hasweb else 0
+                w = wb
+            elif not show_all and limit and w < limit:
+                smallhidden += 1
+                continue
+            elif not show_all and not limit and not w - wb > 0 and wb < WEB_MIN_BYTES:
+                continue
+            kind = 'CF节点' if cf else '+'.join(k for k, ok in (('节点', w - wb >= WEB_MIN_BYTES), ('网站', wb >= WEB_MIN_BYTES or (web_only and wb > 0))) if ok) or ('网站' if wb > 0 and wb >= w - wb else '节点')
+            ls = max(float(opened.get(ip) or 0), float(ls))
+            age = max(0.0, now - float(ls))
+            place = place_name(co, ci) or ('Cloudflare' if cf else ('内网' if is_nat_ip(ip) else '-'))
+            net = isp_display(isp)
+            plist = sorted(portmap.get(ip, ()))
+            hy = ip.startswith(HY_PREFIX)
+            if hy:
+                if names is None:
+                    names = hy_names()
+                port = ip[len(HY_PREFIX):].split('/')[0]
+                place = names.get(int(port)) if port.isdigit() else ''
+                place = place or 'hy2 节点'
+                net = '-'
+                plist = [int(port)] if port.isdigit() else []
+            elif not plist and single_port is not None and not web_only:
+                plist = [single_port]
+            if bnets and blocked_match(ip, bnets):
+                bset.add(ip)
+            rows.append((ip, net, place, d, w, ls, age, kind, plist, hy))
+        # 按最后使用时间从新到旧排序，同时间再按 7 天流量从高到低。
+        rows.sort(key=lambda r: (-float(r[5]), -r[4]))
+        scanhidden = 0
+        if not show_all and not web_only:
+            bad = scan_ips(c, [r for r in rows if r[7] != 'CF节点'], config, opened, now, hasweb)
+            scanhidden = len(bad)
+            rows = [r for r in rows if r[0] not in bad]
+        blockedhidden = 0
+        if not show_all:
+            blockedhidden = len([r for r in rows if r[0] in bset])
+            rows = [r for r in rows if r[0] not in bset]
+        hidden_parts = []
+        if scanhidden:
+            hidden_parts.append('%d 扫描' % scanhidden)
+        if blockedhidden:
+            hidden_parts.append('%d 屏蔽' % blockedhidden)
+        if smallhidden:
+            hidden_parts.append('%d 小流量(<%dKB)' % (smallhidden, limit // 1024))
+        if cfhidden:
+            hidden_parts.append('%d CF节点' % cfhidden)
+        out['hidden'].update({'scan': scanhidden, 'blocked': blockedhidden, 'small': smallhidden, 'cf': cfhidden, 'parts': hidden_parts})
+        if hidden_parts:
+            out['hidden']['text'] = '已隐藏: ' + ' · '.join(hidden_parts)
+        notes = []
+        if any(r[9] for r in rows):
+            gw = nat_gateway()
+            notes.append('hy2 节点无法获取真实来源 IP（%s），按端口统计总流量' % ('NAT 网关 ' + gw if gw else '容器环境'))
+        if (config.get('diag') or {}).get('udp') == 'hysteria' and not web_only:
+            if names is None:
+                names = hy_names()
+            idle = [p for p in ports if p in names and not c.execute(
+                'select 1 from traffic where ts>? and (ip=? or ip like ?) limit 1',
+                (now - 604800, HY_PREFIX + str(p), HY_PREFIX + str(p) + '/%')).fetchone()]
+            if idle:
+                notes.append('无流量节点: ' + '、'.join('%d%s' % (p, '(%s)' % names[p] if names.get(p) else '') for p in idle))
+        natips = [r[0] for r in rows if is_nat_ip(r[0])]
+        if natips and len(natips) * 2 >= len(rows):
+            notes.append('NAT 网关地址（%s）的真实来源 IP 已被网关替换，只能统计总流量' % '、'.join(natips[:2]))
+        if rows and not any(r[8] for r in rows):
+            notes.append('端口信息将在新连接建立后自动记录')
+        if bset and show_all:
+            notes.append('[封] 为已屏蔽 IP（解除屏蔽: liuliang --unblock IP）')
+        out['notes'] = notes
+        out['billing'] = web_billing(config, c, now)
+        if not rows:
+            out['state'] = 'empty'
+            empty = {'kind': 'no-data', 'message': '', 'port_notes': [], 'reasons': [], 'hint': ''}
+            if blockedhidden and not show_all:
+                empty['kind'] = 'all-blocked'
+                empty['message'] = '近7天有流量的 IP 都已屏蔽，查看: liuliang --all'
+            else:
+                if web_only:
+                    empty['message'] = '近7天没有网站访客'
+                else:
+                    empty['message'] = ('近7天无达到 %dKB 的流量记录' % (limit // 1024) if limit else '近7天没有流量记录') + ('，也没有网站访客' if config.get('web') else '')
+                if not web_only and not cfhidden and not scanhidden and not blockedhidden:
+                    empty['port_notes'] = list(port_notes(ports))
+                    empty['reasons'] = ['暂无连接（有新访问后约 1~2 分钟显示）', '端口未加入统计或后台未运行: liuliang --doctor']
+                if cfhidden and not c.execute("select 1 from metadata where key='realip_last'").fetchone():
+                    empty['hint'] = '只看到 Cloudflare IP、没有真实访客，运行 liuliang --doctor 排查'
+            out['empty'] = empty
+            return out
+        hyonly = all(r[9] for r in rows)
+        showkind = (not web_only) and any(r[7] != '节点' for r in rows)
+        total7 = sum(r[4] for r in rows if r[7] != 'CF节点') or 0
+        out['share_total'] = total7
+        real = [r for r in rows if r[7] != 'CF节点']
+        hasdata = [r for r in rows if not (r[3] <= 0 and r[4] <= 0) and r[7] != 'CF节点']
+        for ip, net, pl, d, w, ls, age, kind, plist, hy in rows:
+            dim_row = (d <= 0 and w <= 0) or kind == 'CF节点'
+            pct = int(round(max(0, w) * 100.0 / total7)) if total7 > 0 else 0
+            out['rows'].append({
+                'ip': ip,
+                'display': hy_show(ip) if hy else ip_text(ip, False),
+                'full_ip': ip,
+                'city': pl, 'isp': net if net != '-' else '',
+                'ports': list(plist), 'port_text': port_text(plist),
+                'day': int(d), 'week': int(w), 'week_pct': pct,
+                'last_seen': ls, 'age': age, 'last_abs': _web_stamp(ls) if ls > 0 else '-',
+                'kind': kind, 'blocked': ip in bset, 'is_hy': hy, 'is_cf': kind == 'CF节点',
+                'has_node': '节点' in kind, 'has_site': '网站' in kind,
+                'dim': dim_row, 'active': (not dim_row) and age <= 3600,
+                'heavy': (not dim_row) and w >= 1024 ** 3,
+                'day_hot': (not dim_row) and d >= 100 * 1024 ** 2,
+                'can_block': (not hy) and normalize_block(ip) is not None,
+            })
+        unit = '个节点' if real and all(r[9] for r in real) else '个 IP'
+        tot = {'count': len(real), 'unit': unit, 'day': sum(r[3] for r in real), 'week': sum(r[4] for r in real), 'show_kind': bool(showkind and not hyonly), 'nodes': 0, 'sites': 0}
+        if tot['show_kind']:
+            tot['sites'] = sum(1 for r in real if '网站' in r[7])
+            tot['nodes'] = len(real) - tot['sites']
+        out['totals'] = tot
+        return out
+    finally:
+        c.close()
+
+
+def web_ip_detail(ip, config=None, show_all=False, now=None):
+    """网页控制台「IP 访问明细」：与终端 site_report() 同一套分组、分摊和空状态口径。"""
+    DB = str(DATA / 'history-v1.db')
+    now = time.time() if now is None else float(now)
+    since = now - 604800
+    config = config or {}
+    raw = str(ip or '').strip()
+    found = normalize_ip(raw)
+    key = str(found) if found is not None else raw
+    out = {
+        'ip': key, 'now': now, 'state': 'ok', 'message': '', 'notes': [], 'can_fix': False, 'fix_hint': '',
+        'all': bool(show_all), 'limit': 0 if show_all else 30, 'total_items': 0, 'shown': 0,
+        'groups': [], 'rest': None, 'summary': None, 'info': None,
+    }
+    if not key or (found is None and not key.startswith(HY_PREFIX)):
+        out['state'] = 'invalid'
+        out['message'] = '不是有效的公网 IP 地址'
+        return out
+    out['info'] = {'display': key, 'ports': [], 'port_text': '-', 'city': '', 'isp': '', 'blocked': False, 'is_hy': key.startswith(HY_PREFIX), 'can_block': (not key.startswith(HY_PREFIX)) and normalize_block(key) is not None}
+    if not os.path.exists(DB):
+        if DATA.exists() and not os.access(str(DATA), os.R_OK | os.X_OK):
+            out['state'] = 'unreadable'
+            out['message'] = '无法读取流量数据，请使用 root 运行：liuliang'
+        else:
+            out['state'] = 'no-db'
+            out['message'] = '(暂无流量数据库记录)'
+        return out
+    c = sqlite3.connect(DB, timeout=30)
+    try:
+        tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+        raw_rows = list(c.execute('select host,sum(bytes),sum(hits),max(last) from sites where ip=? and ts>? group by host', (key, since))) if 'sites' in tables else []
+        week = diff(c, key, since, now)
+        day = diff(c, key, now - 86400, now)
+        hasweb = 'web' in [r[1] for r in c.execute('PRAGMA table_info(traffic)')]
+        webb = diff(c, key, since, now, 'web') if hasweb else 0
+        rows = distribute_site_bytes(c, key, raw_rows, week, since, now)
+        info = {}
+        cols = [r[1] for r in c.execute('PRAGMA table_info(clients)')]
+        pick = [x for x in ('ip', 'country', 'city', 'isp', 'last_seen') if x in cols]
+        if pick:
+            rec = c.execute('select %s from clients where ip=?' % ','.join(pick), (key,)).fetchone()
+            if rec:
+                info = dict(zip(pick, rec))
+        status = c.execute("select value from metadata where key='sites'").fetchone() if 'metadata' in tables else None
+        iports = sorted(p for (p,) in c.execute('select port from ip_ports where ip=? and last_seen>?', (key, since))) if 'ip_ports' in tables else []
+        blocked = blocked_match(key, blocked_networks(config.get('blocked') or []))
+    finally:
+        c.close()
+    city = place_name(info.get('country'), info.get('city'))
+    isp = isp_display(info.get('isp')) if info.get('isp') else ''
+    ls = float(info.get('last_seen') or 0)
+    out['info'].update({
+        'display': hy_show(key) if key.startswith(HY_PREFIX) else key,
+        'ports': iports, 'port_text': port_text(iports), 'city': city, 'isp': '' if isp == '-' else isp,
+        'blocked': bool(blocked),
+        'totals': {'week': int(week), 'day': int(day), 'web': int(webb), 'last_seen': ls,
+                   'last_abs': _web_stamp(ls) if ls > 0 else '-', 'age': max(0.0, now - ls) if ls > 0 else None},
+    })
+    if blocked:
+        out['info']['city'] = city or out['info']['city']
+    groups = {}
+    for host, b, h, last in rows:
+        g = groups.setdefault(site_label(host), [0, 0, 0, []])
+        g[0] += b or 0
+        g[1] += h or 0
+        g[2] = max(g[2], last or 0)
+        g[3].append({'host': host, 'bytes': int(b or 0), 'hits': int(h or 0)})
+    if not groups:
+        if not config.get('sites', True):
+            out['state'] = 'disabled'
+            out['message'] = '访问的应用/网站记录已关闭（重装时加 --sites yes 打开）'
+            return out
+        try:
+            status = json.loads(status[0]) if status else None
+        except ValueError:
+            status = None
+        if status is None:
+            out['state'] = 'pending'
+            out['message'] = '还没有记录：后台更新到 ' + VERSION + ' 后，从新产生的连接开始记，等两分钟再看'
+            return out
+        notes = status.get('notes') or []
+        out['notes'] = notes
+        if not status.get('sources'):
+            out['state'] = 'no-sources'
+            out['message'] = '看不到这个 IP 访问了哪些网站：liuliang 要读代理（Xray/sing-box/Hysteria2）自己的访问记录，现在读不到。'
+            if can_enable([], notes):
+                out['can_fix'] = True
+                out['fix_hint'] = SITE_HELP
+            return out
+        out['state'] = 'none'
+        out['message'] = '近7天这个 IP 没有访问记录' + ('，总流量 ' + sz(week) if week else '')
+        if notes_can_fix(notes):
+            out['can_fix'] = True
+            out['fix_hint'] = SITE_HELP
+        return out
+    items = sorted(groups.items(), key=lambda kv: (-kv[1][0], -kv[1][1], -kv[1][2], kv[0]))
+    counted = sum(g[0] for _name, g in items)
+    denom = max(week, counted)
+    limit = len(items) if show_all else 30
+    shown, rest = items[:limit], items[limit:]
+
+    def group_obj(name, g):
+        hosts = sorted(g[3], key=lambda x: (-x['bytes'], -x['hits'], x['host']))
+        return {
+            'name': name, 'bytes': int(g[0]), 'hits': int(g[1]), 'last': g[2],
+            'last_text': _web_stamp(g[2]) if g[2] else '-',
+            'last_age': max(0.0, now - g[2]) if g[2] else None,
+            'share': int(round(max(0, g[0]) * 100.0 / denom)) if denom else 0,
+            'hosts': hosts, 'hosts_text': hosts[0]['host'] + (' 等%d个' % len(hosts) if len(hosts) > 1 else ''),
+            'big': g[0] >= 1024 ** 3,
+        }
+
+    out['groups'] = [group_obj(name, g) for name, g in shown]
+    out['total_items'] = len(items)
+    out['shown'] = len(shown)
+    if rest:
+        out['rest'] = {'count': len(rest), 'bytes': int(sum(g[0] for _n, g in rest)), 'hits': int(sum(g[1] for _n, g in rest))}
+    out['summary'] = {'items': len(items), 'hits': int(sum(g[1] for _n, g in items)), 'bytes': int(denom)}
+    return out
+
+
+def web_block_action(value, unblock=False):
+    """网页控制台的屏蔽/解封：写回 config.json 的 blocked，和 liuliang --block/--unblock 同一份名单。"""
+    config = load_config()
+    target = normalize_block(value)
+    if target is None:
+        raise ValueError('屏蔽目标要是 IP 或网段，如 1.2.3.4 或 1.2.3.0/24')
+    blocked = list(config.get('blocked') or [])
+    if unblock:
+        if target not in blocked:
+            raise ValueError('没有屏蔽过 ' + target)
+        blocked.remove(target)
+    else:
+        if target in blocked:
+            raise ValueError('已经屏蔽了 ' + target)
+        if len(blocked) >= 1024:
+            raise ValueError('屏蔽名单已满（1024 个），先解除几个再加')
+        blocked.append(target)
+    config['blocked'] = sorted(blocked)
+    write_config(config)
+    return target, config['blocked']
+
+
+# ==== WEBUI ASSETS BEGIN ====
+WEB_HTML = r'''<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F8FAFC" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0B1322" media="(prefers-color-scheme: dark)">
+<meta name="csrf-token" content="{{CSRF}}">
+<title>流量台 · liuliang</title>
+<link rel="stylesheet" href="/assets/app.css?v={{VERSION}}">
+</head>
+<body>
+<div id="app"></div>
+<noscript><p class="noscript">流量台需要 JavaScript 才能显示；也可以在 VPS 终端直接运行 liuliang 查看表格。</p></noscript>
+<script src="/assets/app.js?v={{VERSION}}" defer></script>
+</body>
+</html>'''
+WEB_CSS = r'''/* ==========================================================================
+   流量台 · liuliang 网页控制台
+   风格：Minimalism & Swiss Style（UI/UX Pro Max styles.csv）
+   配色：Analytics Dashboard（colors.csv：Blue data + amber highlights）
+   材质：Liquid Glass 仅用于功能层（顶栏 / 浮层 / 弹窗 / 轻提示），内容层一律实底
+   ========================================================================== */
+
+:root {
+  color-scheme: light dark;
+
+  /* ---- 字体：系统字族（不依赖外网字体，VPS 离线可用） ---- */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-data: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", "Roboto Mono", Menlo, Consolas, "Noto Sans Mono CJK SC", "Liberation Mono", monospace;
+
+  /* ---- 语义色 · 浅色 ---- */
+  --bg: #F8FAFC;
+  --surface: #FFFFFF;
+  --surface-2: #EEF2F8;
+  --surface-3: #E3E9F2;
+  --line: #DCE4EF;
+  --line-strong: #B9C6D8;
+
+  --ink: #101B33;
+  --ink-2: #44546B;
+  --ink-3: #5B6C86;
+
+  --primary: #1E40AF;
+  --primary-hover: #1A3899;
+  --primary-ink: #FFFFFF;
+  --primary-text: #1D3FA8;
+  --primary-soft: #E6ECFB;
+  --primary-line: #B8C7F2;
+
+  --accent: #D97706;
+  --accent-text: #B45309;
+  --accent-ink: #92400E;
+  --accent-soft: #FDF1DC;
+
+  --ok: #15803D;
+  --ok-soft: #EDF8F1;
+  --danger: #DC2626;
+  --danger-ink: #B91C1C;
+  --danger-soft: #FDEBEB;
+  --danger-bg: #DC2626;
+  --danger-bg-hover: #B91C1C;
+
+  --bar-track: #E3E9F2;
+  --bar: #1E40AF;
+  --bar-heavy: #D97706;
+  --track: #E3E9F2;
+  --thumb: #FFFFFF;
+  --hover: rgba(16, 27, 51, 0.055);
+  --scrim: rgba(9, 14, 26, 0.48);
+  --edge-fade: rgba(248, 250, 252, 0.82);
+  --focus: #1E40AF;
+
+  /* ---- Liquid Glass 令牌（regular glass；由文档规则 + Apple web-build 换算） ---- */
+  --glass-fill: rgba(255, 255, 255, 0.72);
+  --glass-fill-strong: rgba(255, 255, 255, 0.84);
+  --glass-line: rgba(16, 27, 51, 0.10);
+  --glass-highlight: rgba(255, 255, 255, 0.85);
+  --glass-blur: 24px;
+  --glass-sat: 180%;
+  --glass-shadow: 0 1px 0 rgba(16, 27, 51, 0.05), 0 10px 28px -18px rgba(16, 27, 51, 0.35);
+  --glass-shadow-lg: 0 24px 64px -20px rgba(9, 14, 26, 0.38), 0 2px 6px rgba(9, 14, 26, 0.08);
+
+  /* ---- 阴影 / 圆角 / 间距 / 动效 ---- */
+  --shadow-1: 0 1px 2px rgba(16, 27, 51, 0.05);
+  --shadow-2: 0 8px 28px -16px rgba(16, 27, 51, 0.28), 0 1px 2px rgba(16, 27, 51, 0.05);
+  --r-xs: 6px;
+  --r-sm: 10px;
+  --r-md: 14px;
+  --r-lg: 18px;
+  --r-xl: 22px;
+  --r-pill: 999px;
+  --maxw: 1180px;
+  --topbar-h: calc(60px + env(safe-area-inset-top, 0px));
+  --dur-1: 120ms;
+  --dur-2: 200ms;
+  --dur-3: 320ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+
+  --z-bar: 30;
+  --z-skip: 80;
+  --z-overlay: 50;
+  --z-float: 60;
+  --z-toast: 70;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0B1322;
+    --surface: #111C30;
+    --surface-2: #17253D;
+    --surface-3: #1F3050;
+    --line: #2A3F62;
+    --line-strong: #3E567C;
+
+    --ink: #F2F6FC;
+    --ink-2: #A9B8CE;
+    --ink-3: #8B9DB8;
+
+    --primary: #2F5AD9;
+    --primary-hover: #3B66E6;
+    --primary-ink: #FFFFFF;
+    --primary-text: #9DB8FF;
+    --primary-soft: #182A52;
+    --primary-line: #2E4585;
+
+    --accent: #F59E0B;
+    --accent-text: #FBBF24;
+    --accent-ink: #FCD34D;
+    --accent-soft: #3A2A0E;
+
+    --ok: #4ADE80;
+    --ok-soft: #102E22;
+    --danger: #F87171;
+    --danger-ink: #FCA5A5;
+    --danger-soft: #3A1717;
+    --danger-bg: #DC2626;
+    --danger-bg-hover: #B91C1C;
+
+    --bar-track: #1F3050;
+    --bar: #7FA3FF;
+    --bar-heavy: #F59E0B;
+    --track: #1B2B47;
+    --thumb: #36507C;
+    --hover: rgba(255, 255, 255, 0.06);
+    --scrim: rgba(3, 6, 14, 0.68);
+    --edge-fade: rgba(11, 19, 34, 0.82);
+    --focus: #9DB8FF;
+
+    --glass-fill: rgba(17, 28, 48, 0.74);
+    --glass-fill-strong: rgba(20, 32, 54, 0.86);
+    --glass-line: rgba(255, 255, 255, 0.12);
+    --glass-highlight: rgba(255, 255, 255, 0.14);
+    --glass-shadow: 0 1px 0 rgba(0, 0, 0, 0.35), 0 12px 32px -16px rgba(0, 0, 0, 0.6);
+    --glass-shadow-lg: 0 28px 72px -20px rgba(0, 0, 0, 0.72), 0 2px 8px rgba(0, 0, 0, 0.35);
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --shadow-2: 0 10px 30px -16px rgba(0, 0, 0, 0.6), 0 1px 2px rgba(0, 0, 0, 0.3);
+  }
+}
+
+/* ---- 降级：不支持 backdrop-filter / 减少透明度 / 低端设备（data-fx=lite）→ 实底表面 ---- */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --glass-fill: var(--surface);
+    --glass-fill-strong: var(--surface);
+    --glass-line: var(--line);
+    --glass-highlight: transparent;
+    --glass-blur: 0px;
+    --glass-sat: 100%;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass-fill: var(--surface);
+    --glass-fill-strong: var(--surface);
+    --glass-line: var(--line);
+    --glass-highlight: transparent;
+    --glass-blur: 0px;
+    --glass-sat: 100%;
+  }
+}
+html[data-fx="lite"] {
+  --glass-fill: var(--surface);
+  --glass-fill-strong: var(--surface);
+  --glass-line: var(--line);
+  --glass-highlight: transparent;
+  --glass-blur: 0px;
+  --glass-sat: 100%;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --ink-2: var(--ink);
+    --ink-3: var(--ink);
+    --line: var(--line-strong);
+    --glass-fill: var(--surface);
+    --glass-fill-strong: var(--surface);
+    --glass-blur: 0px;
+    --glass-sat: 100%;
+    --glass-line: var(--line-strong);
+    --glass-highlight: transparent;
+  }
+}
+
+/* ==========================================================================
+   Reset & base
+   ========================================================================== */
+*, *::before, *::after { box-sizing: border-box; }
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  scroll-padding-top: calc(var(--topbar-h) + 84px);
+  scrollbar-gutter: stable;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  min-height: 100dvh;
+}
+h1, h2, h3, p, dl, dd, dt, ul, ol, figure { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+button, input, select { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; }
+a { color: var(--primary-text); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 3px; }
+svg { display: block; flex: none; }
+[hidden] { display: none !important; }
+::selection { background: var(--primary-soft); color: var(--ink); }
+
+:focus { outline: none; }
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+.btn--primary:focus-visible, .btn--danger:focus-visible, .toast__act:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 5px var(--focus);
+}
+html { scrollbar-color: var(--line-strong) transparent; }
+
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+.mono { font-family: var(--font-data); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.noscript { max-width: 560px; margin: 48px auto; padding: 0 20px; color: var(--ink-2); }
+
+.skip-link {
+  position: fixed; left: 12px; top: 10px; z-index: var(--z-skip);
+  transform: translateY(-160%);
+  background: var(--primary); color: var(--primary-ink);
+  padding: 12px 16px; border-radius: var(--r-sm); font-weight: 600; font-size: 0.9375rem;
+  transition: transform var(--dur-2) var(--ease-out);
+}
+.skip-link:focus-visible { transform: none; text-decoration: none; }
+
+/* ==========================================================================
+   Liquid Glass 基础类（只贴在功能层：顶栏 / 浮层 / 弹窗 / 轻提示）
+   ========================================================================== */
+.glass {
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+}
+.glass--strong {
+  background: var(--glass-fill-strong);
+}
+.glass-edge {
+  border: 1px solid var(--glass-line);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), var(--glass-shadow-lg);
+}
+
+/* ==========================================================================
+   顶部导航栏（唯一的常驻玻璃表面）
+   ========================================================================== */
+.topbar {
+  position: sticky; top: 0; z-index: var(--z-bar);
+  padding-top: env(safe-area-inset-top, 0px);
+  border-bottom: 1px solid var(--glass-line);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1px 0 rgba(16, 27, 51, 0.04), 0 12px 28px -24px rgba(16, 27, 51, 0.5);
+}
+.topbar::after {
+  content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 16px; pointer-events: none;
+  background: linear-gradient(to bottom, var(--edge-fade), transparent);
+}
+.topbar__inner {
+  max-width: var(--maxw); margin: 0 auto; height: 60px;
+  padding: 0 max(20px, env(safe-area-inset-right, 0px)) 0 max(20px, env(safe-area-inset-left, 0px));
+  display: flex; align-items: center; gap: 16px;
+}
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand__mark {
+  width: 30px; height: 30px; border-radius: 9px; background: var(--primary);
+  display: grid; place-items: center; color: #fff; flex: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 2px rgba(16, 27, 51, 0.18);
+}
+.brand__mark svg { width: 18px; height: 18px; }
+.brand__name { font-size: 1.0625rem; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
+.brand__sub { font-family: var(--font-data); font-size: 0.75rem; color: var(--ink-3); letter-spacing: 0; }
+
+.nav {
+  position: relative; display: flex; align-items: center; gap: 2px;
+  margin: 0 auto; padding: 3px; border-radius: var(--r-pill);
+  background: var(--hover); border: 1px solid var(--glass-line);
+  max-width: 100%;
+}
+.nav__thumb {
+  position: absolute; top: 3px; bottom: 3px; left: 3px;
+  width: calc((100% - 6px) / var(--nav-count, 2));
+  transform: translateX(calc(var(--nav-index, 0) * 100%));
+  border-radius: var(--r-pill); background: var(--thumb);
+  box-shadow: 0 1px 2px rgba(16, 27, 51, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  transition: transform var(--dur-3) var(--ease-out);
+  pointer-events: none;
+}
+.nav__item {
+  position: relative; z-index: 1; flex: 1 1 0;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 32px; padding: 3px 16px; border-radius: var(--r-pill); line-height: 1.2;
+  font-size: 0.875rem; font-weight: 550; color: var(--ink-2); white-space: nowrap;
+  transition: color var(--dur-1) var(--ease-out);
+}
+.nav__item:hover { color: var(--ink); text-decoration: none; }
+.nav__item[aria-current="page"] { color: var(--ink); font-weight: 650; }
+.nav__count {
+  font-family: var(--font-data); font-size: 0.6875rem; line-height: 1;
+  padding: 3px 5px; border-radius: var(--r-pill); background: var(--hover); color: var(--ink-2);
+}
+.nav__item[aria-current="page"] .nav__count { background: var(--primary-soft); color: var(--primary-text); }
+
+.topbar__actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.nav + .topbar__actions { margin-left: 0; }
+
+.iconbtn {
+  width: 40px; height: 40px; display: inline-grid; place-items: center;
+  border-radius: 12px; border: 1px solid var(--line); background: var(--surface);
+  color: var(--ink-2);
+  transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out), border-color var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out);
+}
+.iconbtn:hover { background: var(--surface-2); color: var(--ink); border-color: var(--line-strong); }
+.iconbtn:active { transform: scale(0.96); }
+.iconbtn svg { width: 19px; height: 19px; }
+.iconbtn[aria-expanded="true"] { background: var(--primary-soft); border-color: var(--primary-line); color: var(--primary-text); }
+.iconbtn.is-busy svg { animation: spin 0.9s linear infinite; }
+.iconbtn--glass {
+  background: var(--glass-fill-strong); border-color: var(--glass-line);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1px 2px rgba(16, 27, 51, 0.08);
+}
+.iconbtn--plain { background: transparent; border-color: transparent; }
+.iconbtn--plain:hover { background: var(--hover); border-color: transparent; }
+
+.progress {
+  position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; overflow: hidden; pointer-events: none;
+  opacity: 0; transition: opacity var(--dur-2) var(--ease-out);
+}
+.progress.is-on { opacity: 1; }
+.progress span {
+  position: absolute; top: 0; bottom: 0; width: 36%; left: -36%;
+  background: var(--primary); border-radius: 2px;
+  animation: indeterminate 1.1s var(--ease-out) infinite;
+}
+@keyframes indeterminate { from { left: -36%; } to { left: 100%; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ==========================================================================
+   Page / masthead / KPI
+   ========================================================================== */
+.page {
+  max-width: var(--maxw); margin: 0 auto;
+  padding: 28px max(20px, env(safe-area-inset-right, 0px)) 56px max(20px, env(safe-area-inset-left, 0px));
+}
+.view { animation: viewIn var(--dur-3) var(--ease-out) both; }
+@keyframes viewIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+.masthead { padding-top: 2px; }
+.eyebrow {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+  font-size: 0.8125rem; font-weight: 600; letter-spacing: 0.02em; color: var(--ink-3);
+}
+.eyebrow__dot { width: 3px; height: 3px; border-radius: 50%; background: var(--line-strong); flex: none; }
+.eyebrow__ports { font-family: var(--font-data); font-weight: 500; letter-spacing: 0; }
+.masthead__row { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-top: 10px; flex-wrap: wrap; }
+.masthead__title { font-size: clamp(1.5rem, 1.25rem + 1vw, 1.875rem); font-weight: 700; letter-spacing: -0.025em; line-height: 1.15; }
+.masthead__note { font-size: 0.875rem; color: var(--ink-2); padding-bottom: 4px; }
+
+.kpis {
+  display: grid; grid-template-columns: 1.45fr 1fr 1fr 1.05fr;
+  margin-top: 20px; border-top: 1px solid var(--line-strong); border-bottom: 1px solid var(--line);
+}
+.kpi { padding: 18px 20px 16px; border-left: 1px solid var(--line); min-width: 0; }
+.kpi:first-child { border-left: 0; padding-left: 0; }
+.kpi__label { display: flex; align-items: center; gap: 6px; font-size: 0.8125rem; font-weight: 600; color: var(--ink-2); }
+.kpi__value {
+  margin-top: 6px; font-family: var(--font-data); font-variant-numeric: tabular-nums;
+  font-size: clamp(1.625rem, 1.25rem + 1.2vw, 2.125rem); font-weight: 600; line-height: 1.08; letter-spacing: -0.035em; color: var(--ink);
+  white-space: nowrap;
+}
+.kpi--hero .kpi__value { font-size: clamp(2.125rem, 1.5rem + 2.2vw, 2.875rem); letter-spacing: -0.045em; }
+.kpi__cap { margin-top: 6px; font-size: 0.8125rem; color: var(--ink-3); line-height: 1.4; }
+.kpi__cap .mono { color: var(--ink-2); }
+.kpi__unit { font-family: var(--font-sans); font-size: 0.9375rem; font-weight: 550; letter-spacing: 0; color: var(--ink-2); margin-left: 2px; }
+.kpi__value--text { font-family: var(--font-sans); font-size: 1.375rem; font-weight: 650; letter-spacing: -0.02em; line-height: 1.3; }
+.kpi__stale { display: inline-flex; align-items: center; gap: 5px; color: var(--accent-text); font-weight: 600; }
+.kpi__stale svg { width: 14px; height: 14px; }
+
+/* ==========================================================================
+   Controls（内容层实底控件行，不用玻璃）
+   ========================================================================== */
+.controls {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px;
+  padding: 14px 0; margin-top: 8px;
+}
+.seg {
+  position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+  padding: 3px; border-radius: 12px; background: var(--track); flex: none;
+}
+.seg__thumb {
+  position: absolute; top: 3px; bottom: 3px; left: 3px;
+  width: calc((100% - 6px) / var(--seg-count, 3));
+  transform: translateX(calc(var(--seg-index, 0) * 100%));
+  border-radius: 9px; background: var(--thumb);
+  box-shadow: 0 1px 2px rgba(16, 27, 51, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  transition: transform var(--dur-3) var(--ease-out);
+  pointer-events: none;
+}
+.seg__btn {
+  position: relative; z-index: 1; min-height: 38px; padding: 7px 14px; line-height: 1.25;
+  font-size: 0.875rem; font-weight: 550; color: var(--ink-2); border-radius: 9px; white-space: nowrap;
+  transition: color var(--dur-1) var(--ease-out);
+}
+.seg__btn:hover { color: var(--ink); }
+.seg__btn[aria-pressed="true"] { color: var(--ink); font-weight: 650; }
+
+.search { position: relative; flex: 1 1 240px; max-width: 440px; min-width: 180px; }
+.search__icon { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); width: 17px; height: 17px; color: var(--ink-3); pointer-events: none; }
+.search__input {
+  width: 100%; min-height: 44px; padding: 9px 40px 9px 38px; line-height: 1.4;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px;
+  font-size: 0.9375rem; color: var(--ink);
+  transition: border-color var(--dur-1) var(--ease-out), box-shadow var(--dur-1) var(--ease-out);
+  -webkit-appearance: none; appearance: none;
+}
+.search__input::placeholder { color: var(--ink-3); opacity: 1; }
+.search__input::-webkit-search-cancel-button { display: none; }
+.search__input:hover { border-color: var(--ink-3); }
+.search__input:focus-visible { border-color: var(--primary); }
+.search__clear {
+  position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+  width: 34px; height: 34px; display: grid; place-items: center; border-radius: 9px; color: var(--ink-3);
+}
+.search__clear:hover { background: var(--surface-2); color: var(--ink); }
+.search__clear svg { width: 16px; height: 16px; }
+
+.chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 12px; line-height: 1.2;
+  border-radius: var(--r-pill); border: 1px solid var(--line); background: transparent;
+  font-size: 0.8125rem; font-weight: 550; color: var(--ink-2); white-space: nowrap;
+  transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out), border-color var(--dur-1) var(--ease-out);
+}
+.chip:hover { background: var(--surface-2); color: var(--ink); }
+.chip[aria-pressed="true"] { background: var(--primary-soft); border-color: var(--primary-line); color: var(--primary-text); font-weight: 650; }
+.chip__n { font-family: var(--font-data); font-size: 0.75rem; color: var(--ink-3); }
+.chip[aria-pressed="true"] .chip__n { color: var(--primary-text); }
+
+.sortsel { display: none; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--ink-2); margin-left: auto; }
+.selectwrap { position: relative; }
+.selectwrap select {
+  -webkit-appearance: none; appearance: none; min-height: 44px; padding: 9px 36px 9px 12px; line-height: 1.3;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px;
+  font-size: 0.875rem; font-weight: 550; color: var(--ink); cursor: pointer;
+}
+.selectwrap svg { position: absolute; right: 11px; top: 50%; transform: translateY(-50%); width: 16px; height: 16px; color: var(--ink-3); pointer-events: none; }
+
+/* ==========================================================================
+   Panel / table
+   ========================================================================== */
+.panel {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
+  box-shadow: var(--shadow-1);
+}
+.table-panel { overflow: hidden; }
+.ledger { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: auto; }
+.ledger th {
+  padding: 11px 12px; text-align: left; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.03em;
+  color: var(--ink-3); border-bottom: 1px solid var(--line); white-space: nowrap; background: var(--surface);
+}
+.ledger th:first-child, .ledger td:first-child { padding-left: 20px; }
+.ledger th:last-child, .ledger td:last-child { padding-right: 16px; }
+.ledger th.num, .ledger td.num { text-align: right; }
+.thbtn {
+  display: inline-flex; align-items: center; gap: 4px; color: inherit; font: inherit; letter-spacing: inherit;
+  height: 28px; margin: -4px -6px; padding: 0 6px; border-radius: 7px;
+  transition: color var(--dur-1) var(--ease-out), background var(--dur-1) var(--ease-out);
+}
+.thbtn:hover { color: var(--ink); background: var(--surface-2); }
+.thbtn[data-active="true"] { color: var(--ink); }
+.thbtn .sortmark { width: 13px; height: 13px; opacity: 0.0; transition: opacity var(--dur-1) var(--ease-out); }
+.thbtn[data-active="true"] .sortmark { opacity: 1; }
+.thbtn[data-dir="asc"] .sortmark { transform: rotate(180deg); }
+
+.ledger tbody td {
+  padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: middle;
+  font-size: 0.875rem; color: var(--ink); line-height: 1.35;
+}
+.ledger tbody tr:last-child td { border-bottom: 0; }
+.row { cursor: pointer; transition: background var(--dur-1) var(--ease-out); }
+.row:hover td, .row:focus-within td { background: var(--surface-2); }
+.row--dim td { color: var(--ink-3); }
+.row--dim .ip, .row--dim .weeknum, .row--dim .num { color: var(--ink-3) !important; font-weight: 500; }
+
+.c-id { min-width: 200px; }
+.idbtn {
+  display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  text-align: left; border-radius: var(--r-sm); padding: 2px 4px; margin: -2px -4px; max-width: 100%;
+}
+.idline { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ip { font-size: 0.9375rem; font-weight: 650; letter-spacing: -0.02em; color: var(--ink); overflow-wrap: anywhere; }
+.idbtn:hover .ip { color: var(--primary-text); }
+.hy-name { font-size: 0.9375rem; font-weight: 650; color: var(--ink); }
+.hy-sub { font-family: var(--font-data); font-size: 0.75rem; color: var(--ink-3); }
+
+.badges { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.badge {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 6px;
+  font-size: 0.6875rem; font-weight: 650; letter-spacing: 0.01em; white-space: nowrap;
+  background: var(--surface-2); color: var(--ink-2);
+}
+.badge--site { background: var(--primary-soft); color: var(--primary-text); }
+.badge--blocked { background: var(--danger-soft); color: var(--danger-ink); }
+.badge--cf { background: transparent; color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--line-strong); }
+.badge--blocked svg { width: 11px; height: 11px; margin-right: 2px; }
+
+.c-loc { white-space: nowrap; }
+.loc { display: block; font-size: 0.875rem; color: var(--ink); max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+.isp { display: block; font-size: 0.75rem; color: var(--ink-3); max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+.row--dim .loc { color: var(--ink-3); }
+
+.c-port { white-space: nowrap; }
+.port {
+  display: inline-block; font-family: var(--font-data); font-size: 0.75rem; line-height: 1;
+  padding: 4px 6px; border-radius: 6px; background: var(--surface-2); color: var(--ink-2);
+  border: 1px solid var(--line);
+}
+.port + .port { margin-left: 4px; }
+.port--more { background: transparent; border-style: dashed; color: var(--ink-3); }
+.port--none { color: var(--ink-3); font-family: var(--font-data); font-size: 0.8125rem; }
+
+.num { font-family: var(--font-data); font-variant-numeric: tabular-nums; letter-spacing: -0.015em; white-space: nowrap; }
+td.num { font-size: 0.875rem; font-weight: 550; }
+td.day-hot { color: var(--accent-text); font-weight: 650; }
+
+.c-week { white-space: nowrap; min-width: 168px; }
+.weeknum { display: block; font-family: var(--font-data); font-variant-numeric: tabular-nums; font-size: 0.9375rem; font-weight: 650; letter-spacing: -0.02em; color: var(--ink); }
+.weeknum--heavy { color: var(--accent-text); }
+.weekmeta { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 3px; }
+.weekbar { width: 76px; height: 3px; border-radius: 2px; background: var(--bar-track); overflow: hidden; flex: none; }
+.weekbar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--bar); transition: width var(--dur-3) var(--ease-out); }
+.weekbar i.is-heavy { background: var(--bar-heavy); }
+.weekpct { font-family: var(--font-data); font-size: 0.75rem; color: var(--ink-3); min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; }
+
+.c-last { white-space: nowrap; text-align: right; }
+.ago { font-size: 0.8125rem; color: var(--ink-2); }
+.ago--active { color: var(--ok); font-weight: 650; }
+.ledger th.c-last .thbtn { justify-content: flex-end; }
+
+.ledger td.c-act, .ledger th.c-act { width: 52px; padding-left: 0; text-align: right; }
+.ledger th.c-act .sr-only { display: inline; }
+.rowmenu {
+  width: 36px; height: 36px; display: inline-grid; place-items: center; border-radius: 10px; color: var(--ink-3);
+  transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+.rowmenu:hover, .rowmenu[aria-expanded="true"] { background: var(--surface-3); color: var(--ink); }
+.rowmenu svg { width: 18px; height: 18px; }
+
+.hiddenbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 8px 10px 8px 18px; margin-top: 10px; border-radius: var(--r-md); background: var(--surface-2);
+  border-color: var(--line); box-shadow: none;
+  font-size: 0.8125rem; color: var(--ink-2);
+}
+.hiddenbar__text { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hiddenbar__text svg { width: 15px; height: 15px; color: var(--ink-3); }
+.hiddenbar__text b { font-weight: 600; color: var(--ink); }
+.linkbtn {
+  display: inline-flex; align-items: center; gap: 2px; height: 32px; padding: 0 8px; border-radius: 8px;
+  color: var(--primary-text); font-weight: 600; font-size: 0.8125rem; white-space: nowrap;
+}
+.linkbtn:hover { background: var(--primary-soft); }
+.linkbtn svg { width: 15px; height: 15px; }
+
+/* notes */
+.notes { margin-top: 14px; display: grid; gap: 6px; }
+.note { display: flex; align-items: flex-start; gap: 8px; font-size: 0.8125rem; line-height: 1.55; color: var(--ink-2); }
+.note svg { width: 15px; height: 15px; margin-top: 2px; color: var(--ink-3); }
+
+/* billing */
+.billing { margin-top: 28px; padding: 18px 20px 16px; }
+.billing__head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.billing__title { display: flex; align-items: center; gap: 8px; font-size: 0.9375rem; font-weight: 650; letter-spacing: -0.01em; }
+.billing__span { font-family: var(--font-data); font-size: 0.75rem; color: var(--ink-3); }
+.modechip {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px;
+  background: var(--surface-2); color: var(--ink-2); font-size: 0.75rem; font-weight: 600;
+}
+.billing__grid { display: grid; grid-template-columns: repeat(3, 1fr); margin-top: 14px; border-top: 1px solid var(--line); }
+.billing__cell { padding: 12px 16px 2px; border-left: 1px solid var(--line); min-width: 0; }
+.billing__cell:first-child { border-left: 0; padding-left: 0; }
+.billing__label { font-size: 0.75rem; color: var(--ink-3); font-weight: 550; }
+.billing__val { margin-top: 4px; font-family: var(--font-data); font-variant-numeric: tabular-nums; font-size: 1.25rem; font-weight: 600; letter-spacing: -0.03em; color: var(--ink); white-space: nowrap; }
+.billing__note { margin-top: 12px; font-size: 0.75rem; color: var(--ink-3); line-height: 1.5; }
+.billing__table { width: 100%; margin-top: 12px; border-collapse: collapse; font-size: 0.8125rem; }
+.billing__table th, .billing__table td { padding: 8px 8px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap; }
+.billing__table th:first-child, .billing__table td:first-child { text-align: left; padding-left: 0; }
+.billing__table thead th { border-top: 0; font-size: 0.75rem; font-weight: 600; color: var(--ink-3); padding-top: 10px; }
+.billing__table td { font-family: var(--font-data); font-variant-numeric: tabular-nums; font-weight: 550; }
+.billing__table td:first-child { font-family: var(--font-sans); font-weight: 500; color: var(--ink-2); }
+
+/* ==========================================================================
+   Skeleton / states
+   ========================================================================== */
+.sk { position: relative; overflow: hidden; background: var(--surface-3); border-radius: 6px; height: 12px; }
+.sk::after {
+  content: ""; position: absolute; inset: 0; transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+  animation: shimmer 1.5s var(--ease-out) infinite;
+}
+@media (prefers-color-scheme: dark) { .sk::after { background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent); } }
+@keyframes shimmer { to { transform: translateX(100%); } }
+.sk--w40 { width: 40%; } .sk--w55 { width: 55%; } .sk--w70 { width: 70%; } .sk--w25 { width: 25%; } .sk--w85 { width: 85%; }
+.sk--title { width: 190px; height: 30px; margin-top: 12px; border-radius: 8px; }
+.sk--kpi { width: 62%; height: 40px; margin-top: 12px; border-radius: 8px; }
+.sk--kpi2 { width: 56%; height: 28px; margin-top: 12px; border-radius: 8px; }
+.sk--seg { width: 258px; height: 44px; border-radius: 12px; }
+.sk--input { width: 320px; max-width: 100%; height: 44px; border-radius: 12px; }
+.statewrap { margin-top: 22px; }
+.card__hint { font-size: 0.75rem; color: var(--primary-text); font-weight: 600; white-space: nowrap; }
+.masthead__note { margin-top: 8px; max-width: 680px; line-height: 1.6; }
+.skrow td { padding: 16px 12px; border-bottom: 1px solid var(--line); }
+.skrow:last-child td { border-bottom: 0; }
+.skrow:first-child td { padding-left: 20px; }
+.sk-cards { display: none; }
+
+.state { padding: 40px 24px 36px; text-align: center; display: flex; flex-direction: column; align-items: center; }
+.state__icon { width: 52px; height: 52px; border-radius: 16px; display: grid; place-items: center; background: var(--surface-2); color: var(--ink-2); margin-bottom: 14px; }
+.state__icon svg { width: 24px; height: 24px; }
+.state__icon--danger { background: var(--danger-soft); color: var(--danger-ink); }
+.state__icon--accent { background: var(--accent-soft); color: var(--accent-ink); }
+.state__title { font-size: 1.125rem; font-weight: 650; letter-spacing: -0.015em; }
+.state__text { margin-top: 6px; max-width: 560px; font-size: 0.875rem; color: var(--ink-2); line-height: 1.65; overflow-wrap: anywhere; }
+.state__list { margin-top: 14px; text-align: left; display: grid; gap: 6px; max-width: 520px; font-size: 0.8125rem; color: var(--ink-2); }
+.state__list li { display: flex; gap: 8px; align-items: flex-start; }
+.state__list li::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--line-strong); margin-top: 8px; flex: none; }
+.state__list b { font-weight: 600; color: var(--ink); }
+.state__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 20px; }
+.state .cmd { margin-top: 14px; text-align: left; }
+.state--inline { padding: 26px 12px 20px; }
+.state--inline .state__title { font-size: 1rem; }
+
+.cmd {
+  display: inline-flex; align-items: center; gap: 8px; max-width: 100%;
+  padding: 6px 6px 6px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line);
+  font-family: var(--font-data); font-size: 0.8125rem; color: var(--ink);
+}
+.cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmd__copy { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; color: var(--ink-2); flex: none; }
+.cmd__copy:hover { background: var(--surface-3); color: var(--ink); }
+.cmd__copy svg { width: 15px; height: 15px; }
+
+/* ==========================================================================
+   Mobile cards（< 900px 的表格替身）
+   ========================================================================== */
+.cards { display: none; }
+.card {
+  display: block; width: 100%; text-align: left; padding: 14px 14px 12px; background: var(--surface); cursor: pointer;
+  border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--shadow-1);
+  transition: background var(--dur-1) var(--ease-out), border-color var(--dur-1) var(--ease-out);
+}
+.card:active { background: var(--surface-2); }
+.card__top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.card__id { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.card__ip { font-size: 1rem; }
+.card__loc { font-size: 0.8125rem; color: var(--ink-2); }
+.card__loc span + span::before { content: " · "; color: var(--ink-3); }
+.card__menu { width: 44px; height: 44px; margin: -10px -10px 0 0; flex: none; }
+.card__metrics { display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); align-items: end; }
+.metric__label { font-size: 0.75rem; color: var(--ink-3); font-weight: 550; }
+.metric__value { margin-top: 3px; font-family: var(--font-data); font-variant-numeric: tabular-nums; font-size: 0.9375rem; font-weight: 650; letter-spacing: -0.02em; white-space: nowrap; }
+.metric__value--lg { font-size: 1.0625rem; }
+.metric__value--heavy { color: var(--accent-text); }
+.metric__value--active { color: var(--ok); }
+.metric--end { text-align: right; }
+.card .weekbar { width: 100%; margin-top: 6px; }
+.card__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
+.card--dim .metric__value, .card--dim .card__ip { color: var(--ink-3); font-weight: 550; }
+.sk-cards { display: none; }
+
+/* ==========================================================================
+   Blocked list view
+   ========================================================================== */
+.form { padding: 18px 20px; margin-top: 20px; }
+.field__label { display: block; font-size: 0.875rem; font-weight: 650; margin-bottom: 8px; }
+.field__row { display: flex; gap: 10px; flex-wrap: wrap; }
+.field__input {
+  flex: 1 1 260px; min-height: 44px; padding: 9px 14px; background: var(--bg); border: 1px solid var(--line-strong); line-height: 1.4;
+  border-radius: 12px; font-family: var(--font-data); font-size: 0.9375rem; color: var(--ink); min-width: 0;
+  transition: border-color var(--dur-1) var(--ease-out), box-shadow var(--dur-1) var(--ease-out);
+}
+.field__input::placeholder { font-family: var(--font-sans); color: var(--ink-3); opacity: 1; }
+.field__input:focus-visible { border-color: var(--primary); }
+.field__input[aria-invalid="true"] { border-color: var(--danger); }
+.field__hint { margin-top: 8px; font-size: 0.8125rem; color: var(--ink-3); line-height: 1.55; }
+.field__error { margin-top: 8px; display: flex; align-items: flex-start; gap: 6px; font-size: 0.8125rem; color: var(--danger-ink); font-weight: 550; }
+.field__error svg { width: 15px; height: 15px; margin-top: 1px; flex: none; }
+
+.blocklist { margin-top: 16px; overflow: hidden; }
+.blocklist__head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 14px 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.blocklist__title { font-size: 0.9375rem; font-weight: 650; }
+.blocklist__sub { font-size: 0.8125rem; color: var(--ink-3); }
+.blockitem { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.blockitem:last-child { border-bottom: 0; }
+.blockitem__main { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.blockitem__target { font-family: var(--font-data); font-size: 0.9375rem; font-weight: 650; overflow-wrap: anywhere; }
+.blockitem__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 0.8125rem; color: var(--ink-3); }
+.blockitem__actions { display: flex; gap: 8px; align-items: center; }
+
+/* ==========================================================================
+   Buttons
+   ========================================================================== */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 44px; padding: 8px 18px; border-radius: 12px; line-height: 1.3;
+  font-size: 0.9375rem; font-weight: 600; letter-spacing: -0.005em; white-space: nowrap;
+  transition: background var(--dur-1) var(--ease-out), border-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out);
+}
+.btn:active { transform: scale(0.98); }
+.btn svg { width: 17px; height: 17px; }
+.btn--primary { background: var(--primary); color: var(--primary-ink); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16); }
+.btn--primary:hover { background: var(--primary-hover); }
+.btn--plain { background: var(--surface); border: 1px solid var(--line-strong); color: var(--ink); }
+.btn--plain:hover { background: var(--surface-2); border-color: var(--ink-3); }
+.btn--quiet { background: transparent; color: var(--primary-text); padding: 8px 12px; }
+.btn--quiet:hover { background: var(--primary-soft); }
+.btn--danger { background: var(--danger-bg); color: #FFFFFF; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14); }
+.btn--danger:hover { background: var(--danger-bg-hover); }
+.btn--danger-quiet { background: transparent; color: var(--danger-ink); border: 1px solid var(--line); padding: 8px 14px; }
+.btn--danger-quiet:hover { background: var(--danger-soft); border-color: var(--danger-soft); }
+.btn--small { min-height: 36px; padding: 6px 12px; font-size: 0.8125rem; border-radius: 10px; }
+.btn[disabled], .btn.is-busy { opacity: 0.6; cursor: not-allowed; transform: none; }
+.btn.is-busy svg { animation: spin 0.9s linear infinite; }
+
+/* ==========================================================================
+   Footer
+   ========================================================================== */
+.foot {
+  max-width: var(--maxw); margin: 0 auto; padding: 18px 20px calc(28px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 8px 20px;
+  justify-content: space-between; font-size: 0.75rem; color: var(--ink-3); line-height: 1.6;
+}
+.foot__group { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
+.foot code { font-family: var(--font-data); font-size: 0.75rem; color: var(--ink-2); background: var(--surface-2); padding: 1px 5px; border-radius: 5px; }
+
+/* ==========================================================================
+   Overlays: scrim / sheet / dialog / menu / popover / toast
+   ========================================================================== */
+.overlay { position: fixed; inset: 0; z-index: var(--z-overlay); display: flex; }
+.scrim {
+  position: absolute; inset: 0; background: var(--scrim);
+  animation: fadeIn var(--dur-2) var(--ease-out) both;
+}
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+
+/* ---- IP 明细：桌面右侧抽屉 / 移动底部抽屉 ---- */
+.sheet {
+  position: relative; margin-left: auto; height: 100vh; height: 100dvh; width: min(540px, 94vw);
+  display: flex; flex-direction: column; background: var(--surface);
+  border-left: 1px solid var(--line); box-shadow: -24px 0 64px -24px rgba(9, 14, 26, 0.45);
+  animation: sheetIn var(--dur-3) var(--ease-out) both; overflow: hidden;
+}
+@keyframes sheetIn { from { transform: translateX(28px); opacity: 0; } to { transform: none; opacity: 1; } }
+.sheet__bar {
+  position: relative; z-index: 2; display: flex; align-items: center; gap: 12px;
+  padding: 14px 14px 12px 20px; border-bottom: 1px solid var(--glass-line);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+}
+.sheet__titlewrap { flex: 1; min-width: 0; }
+.sheet__eyebrow { font-size: 0.75rem; font-weight: 600; letter-spacing: 0.04em; color: var(--ink-3); line-height: 1.3; }
+.sheet__title { margin-top: 4px; font-family: var(--font-data); font-size: 1.125rem; font-weight: 650; letter-spacing: -0.02em; overflow-wrap: anywhere; line-height: 1.3; }
+.grabber { display: none; }
+.sheet__body { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 20px 24px; background: var(--surface); overscroll-behavior: contain; }
+.sheet__foot {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  padding: 12px 20px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--surface);
+}
+.sheet__foot .btn { flex: 1 1 auto; }
+.sheet__foot-spacer { flex: 1; }
+
+.ident { display: flex; flex-direction: column; gap: 8px; }
+.ident__top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.ident__ip { font-family: var(--font-data); font-size: 1.375rem; font-weight: 650; letter-spacing: -0.025em; overflow-wrap: anywhere; line-height: 1.25; }
+.ident__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 0.875rem; color: var(--ink-2); }
+.ident__meta span { display: inline-flex; align-items: center; gap: 5px; }
+.ident__meta svg { width: 14px; height: 14px; color: var(--ink-3); }
+
+.tri { display: grid; grid-template-columns: repeat(3, 1fr); margin-top: 16px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.tri__cell { padding: 12px 14px; border-left: 1px solid var(--line); min-width: 0; }
+.tri__cell:first-child { border-left: 0; padding-left: 0; }
+.tri__label { font-size: 0.75rem; color: var(--ink-3); font-weight: 550; }
+.tri__val { margin-top: 3px; font-family: var(--font-data); font-variant-numeric: tabular-nums; font-size: 1.0625rem; font-weight: 600; letter-spacing: -0.025em; white-space: nowrap; }
+.tri__val--text { font-family: var(--font-sans); font-size: 0.9375rem; letter-spacing: -0.01em; line-height: 1.45; white-space: normal; }
+.tri__val--active { color: var(--ok); }
+.tri__val--heavy { color: var(--accent-text); }
+
+.sect { margin-top: 22px; }
+.sect__head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+.sect__title { font-size: 0.8125rem; font-weight: 650; letter-spacing: 0.03em; color: var(--ink-3); }
+.sect__meta { font-size: 0.75rem; color: var(--ink-3); }
+.apps { margin-top: 4px; }
+.appitem { padding: 12px 0 11px; border-bottom: 1px solid var(--line); }
+.appitem:last-child { border-bottom: 0; }
+.appitem__top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.appitem__name { font-size: 0.9375rem; font-weight: 650; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.appitem__bytes { font-family: var(--font-data); font-variant-numeric: tabular-nums; font-size: 0.9375rem; font-weight: 650; letter-spacing: -0.015em; white-space: nowrap; }
+.appitem__bytes--big { color: var(--accent-text); }
+.appitem__bar { height: 4px; border-radius: 2px; background: var(--bar-track); margin-top: 8px; overflow: hidden; }
+.appitem__bar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--bar); transition: width var(--dur-3) var(--ease-out); }
+.appitem__bar i.is-heavy { background: var(--bar-heavy); }
+.appitem__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 7px; font-size: 0.75rem; color: var(--ink-3); }
+.appitem__meta .sep { width: 2px; height: 2px; border-radius: 50%; background: var(--line-strong); }
+.appitem__meta .mono { overflow-wrap: anywhere; }
+.hosts { margin-top: 6px; }
+.hosts summary { display: inline-flex; align-items: center; gap: 3px; cursor: pointer; font-size: 0.75rem; font-weight: 600; color: var(--primary-text); list-style: none; padding: 4px 0; border-radius: 6px; }
+.hosts summary::-webkit-details-marker { display: none; }
+.hosts summary svg { width: 13px; height: 13px; transition: transform var(--dur-1) var(--ease-out); }
+.hosts[open] summary svg { transform: rotate(90deg); }
+.hosts__list { margin-top: 4px; padding: 6px 10px; border-radius: 10px; background: var(--surface-2); display: grid; gap: 4px; }
+.hostrow { display: flex; justify-content: space-between; gap: 12px; font-family: var(--font-data); font-size: 0.75rem; color: var(--ink-2); }
+.hostrow span:first-child { overflow-wrap: anywhere; }
+.hostrow span:last-child { white-space: nowrap; color: var(--ink-3); }
+.sect__more { margin-top: 8px; display: flex; justify-content: center; }
+.sect__summary { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line-strong); display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 0.8125rem; color: var(--ink-2); }
+.sect__summary b { font-weight: 600; color: var(--ink); font-family: var(--font-data); }
+
+/* ---- Confirm dialog：整块 regular glass 面板 ---- */
+.overlay--center { align-items: center; justify-content: center; padding: 20px; }
+.overlay--center .scrim { position: fixed; }
+.dialog {
+  position: relative; width: min(430px, 100%); border-radius: var(--r-xl); padding: 24px 24px 20px;
+  animation: dialogIn var(--dur-3) var(--ease-out) both;
+}
+@keyframes dialogIn { from { opacity: 0; transform: translateY(10px) scale(0.97); } to { opacity: 1; transform: none; } }
+.dialog__icon { width: 44px; height: 44px; border-radius: 14px; display: grid; place-items: center; background: var(--danger-soft); color: var(--danger-ink); margin-bottom: 14px; }
+.dialog__icon svg { width: 21px; height: 21px; }
+.dialog__title { font-size: 1.1875rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.35; overflow-wrap: anywhere; }
+.dialog__text { margin-top: 8px; font-size: 0.875rem; line-height: 1.65; color: var(--ink-2); }
+.dialog__text code { font-family: var(--font-data); font-size: 0.8125rem; background: var(--surface-2); padding: 1px 5px; border-radius: 5px; color: var(--ink); overflow-wrap: anywhere; }
+.dialog__actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; flex-wrap: wrap; }
+
+/* ---- Menu (row actions) / popover (about) ---- */
+.menu, .popover {
+  position: fixed; z-index: var(--z-float); border-radius: 16px;
+}
+.menu { min-width: 196px; padding: 6px; transform-origin: top right; animation: popIn 160ms var(--ease-out) both; }
+@keyframes popIn { from { opacity: 0; transform: translateY(-4px) scale(0.97); } to { opacity: 1; transform: none; } }
+.menu__item {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 42px; padding: 8px 10px; border-radius: 10px; line-height: 1.3;
+  font-size: 0.875rem; font-weight: 550; color: var(--ink); text-align: left;
+  transition: background var(--dur-1) var(--ease-out);
+}
+.menu__item:hover { background: var(--hover); }
+.menu__item:focus-visible { background: var(--hover); outline: 3px solid var(--focus); outline-offset: -3px; }
+.menu__item svg { width: 16px; height: 16px; color: var(--ink-3); }
+.menu__item--danger { color: var(--danger-ink); }
+.menu__item--danger svg { color: var(--danger-ink); }
+.menu__item[disabled] { color: var(--ink-3); cursor: not-allowed; }
+.menu__sep { height: 1px; margin: 5px 8px; background: var(--glass-line); }
+.menu__note { padding: 4px 10px 6px; font-size: 0.75rem; color: var(--ink-3); line-height: 1.5; }
+
+.popover { width: 400px; max-width: calc(100vw - 24px); max-height: min(76dvh, 660px); overflow-y: auto; padding: 18px 18px 16px; transform-origin: top right; animation: popIn 180ms var(--ease-out) both; overscroll-behavior: contain; }
+.popover__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.popover__title { font-size: 1.0625rem; font-weight: 700; letter-spacing: -0.015em; }
+.popover__sub { margin-top: 2px; font-size: 0.75rem; color: var(--ink-3); font-family: var(--font-data); }
+.about { display: grid; gap: 16px; margin-top: 12px; }
+.about__h { font-size: 0.75rem; font-weight: 650; letter-spacing: 0.04em; color: var(--ink-3); margin-bottom: 6px; }
+.about__p { font-size: 0.8125rem; line-height: 1.65; color: var(--ink-2); }
+.about__list { display: grid; gap: 5px; font-size: 0.8125rem; line-height: 1.6; color: var(--ink-2); }
+.about__list li { display: flex; gap: 8px; }
+.about__list li::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--line-strong); margin-top: 8px; flex: none; }
+.cfg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
+.cfg__row { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.cfg__k { font-size: 0.75rem; color: var(--ink-3); }
+.cfg__v { font-size: 0.8125rem; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.cmds { display: grid; gap: 7px; }
+.cmds__row { display: flex; align-items: center; gap: 10px; font-size: 0.8125rem; }
+.cmds__code { font-family: var(--font-data); font-size: 0.75rem; background: var(--surface-2); border: 1px solid var(--line); padding: 3px 7px; border-radius: 7px; color: var(--ink); white-space: nowrap; flex: none; max-width: 62%; overflow: hidden; text-overflow: ellipsis; }
+.cmds__desc { color: var(--ink-2); }
+.about__tunnel { font-family: var(--font-data); font-size: 0.75rem; background: var(--surface-2); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; overflow-wrap: anywhere; color: var(--ink); line-height: 1.55; }
+
+/* ---- Toasts (glass pills) ---- */
+.toasts {
+  position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  z-index: var(--z-toast); display: flex; flex-direction: column; align-items: center; gap: 8px;
+  width: max-content; max-width: calc(100vw - 24px); pointer-events: none;
+}
+.toast {
+  pointer-events: auto; display: flex; align-items: center; gap: 10px;
+  min-height: 46px; padding: 6px 8px 6px 14px; border-radius: var(--r-pill);
+  font-size: 0.875rem; font-weight: 550; color: var(--ink);
+  animation: toastIn 240ms var(--ease-out) both; max-width: 100%;
+}
+@keyframes toastIn { from { opacity: 0; transform: translateY(12px) scale(0.96); } to { opacity: 1; transform: none; } }
+.toast.is-leaving { animation: toastOut 180ms var(--ease-in) both; }
+@keyframes toastOut { to { opacity: 0; transform: translateY(8px) scale(0.97); } }
+.toast__icon { width: 18px; height: 18px; color: var(--ok); flex: none; }
+.toast__icon--danger { color: var(--danger); }
+.toast__msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toast__act {
+  display: inline-flex; align-items: center; height: 34px; padding: 0 12px; border-radius: var(--r-pill);
+  font-size: 0.8125rem; font-weight: 650; color: var(--primary-text); flex: none;
+}
+.toast__act:hover { background: var(--hover); }
+
+/* ==========================================================================
+   响应式
+   ========================================================================== */
+@media (min-width: 900px) {
+  .controls--sticky {
+    position: sticky; top: var(--topbar-h); z-index: 20;
+    background: var(--bg); margin-left: -20px; margin-right: -20px; padding-left: 20px; padding-right: 20px;
+    box-shadow: 0 1px 0 var(--line);
+  }
+}
+
+@media (max-width: 1023px) {
+  .c-loc .isp { display: none; }
+  .ledger th:nth-child(2), .ledger td:nth-child(2) { display: none; }
+  .loc { max-width: 140px; }
+}
+
+@media (max-width: 899px) {
+  .page { padding: 20px max(16px, env(safe-area-inset-right, 0px)) 44px max(16px, env(safe-area-inset-left, 0px)); }
+  .topbar__inner { padding: 0 max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); gap: 10px; }
+  .brand { flex: none; }
+  .brand__sub { display: none; }
+  .topbar__actions { flex: none; }
+  .nav { margin: 0 auto; min-width: 0; }
+  .nav__item { padding: 0 12px; }
+  .kpis { grid-template-columns: 1fr 1fr; }
+  .kpi { padding: 14px 14px 13px; border-left: 1px solid var(--line); }
+  .kpi:first-child { grid-column: 1 / -1; border-left: 0; padding-left: 0; border-bottom: 1px solid var(--line); padding-bottom: 16px; }
+  .kpi:nth-child(2) { border-left: 0; padding-left: 0; }
+  .kpi:nth-child(4) { border-left: 0; padding-left: 0; border-top: 1px solid var(--line); grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px 14px; flex-wrap: wrap; }
+  .kpi:nth-child(4) .kpi__value { margin-top: 0; }
+  .kpi:nth-child(4) .kpi__label { flex: none; }
+  .kpi:nth-child(4) .kpi__cap { margin-top: 0; }
+
+  .table-panel { display: none; }
+  .cards { display: grid; gap: 10px; }
+  .sk-table { display: none; }
+  .sk-cards { display: grid; gap: 10px; }
+  .skcard { padding: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-md); display: grid; gap: 10px; }
+
+  .controls { padding: 12px 0 4px; gap: 10px; }
+  .seg { width: 100%; }
+  .seg__btn { height: 42px; padding: 0 6px; }
+  .search { max-width: none; flex: 1 1 100%; order: 2; }
+  .controls .chips { order: 3; margin-left: 0; }
+  .sortsel { display: flex; order: 4; margin-left: auto; }
+  .sk--seg { width: 100%; }
+  .sk--input { width: 100%; }
+  .controls .chips:empty { display: none; }
+
+  .billing__grid { grid-template-columns: 1fr 1fr 1fr; }
+  .billing__cell { padding: 10px 10px 2px; }
+  .billing__val { font-size: 1.0625rem; }
+
+  .sheet {
+    margin: auto 0 0 0; width: 100%; height: auto; max-height: 92dvh;
+    border-left: 0; border-top: 1px solid var(--line); border-radius: var(--r-xl) var(--r-xl) 0 0;
+    box-shadow: 0 -24px 64px -24px rgba(9, 14, 26, 0.5);
+    animation: sheetUp var(--dur-3) var(--ease-out) both;
+  }
+  @keyframes sheetUp { from { transform: translateY(36px); opacity: 0; } to { transform: none; opacity: 1; } }
+  .sheet__bar { padding-top: 22px; border-radius: var(--r-xl) var(--r-xl) 0 0; }
+  .grabber { display: block; position: absolute; top: 8px; left: 50%; transform: translateX(-50%); width: 36px; height: 5px; border-radius: 3px; background: var(--line-strong); opacity: 0.7; }
+  .toasts { bottom: calc(14px + env(safe-area-inset-bottom)); }
+
+  .popover {
+    left: 12px !important; right: 12px; top: auto !important; bottom: calc(12px + env(safe-area-inset-bottom));
+    width: auto; max-height: 78dvh; transform-origin: bottom center;
+  }
+  .iconbtn { width: 48px; height: 48px; border-radius: 14px; }
+  .rowmenu { width: 44px; height: 44px; }
+  .chip { min-height: 44px; padding: 8px 14px; }
+  .btn--small { min-height: 44px; padding: 8px 12px; }
+  .nav { padding: 1px; }
+  .nav__thumb { top: 1px; bottom: 1px; left: 1px; width: calc((100% - 2px) / var(--nav-count, 2)); }
+  .nav__item { min-height: 44px; padding: 6px 14px; font-size: 0.875rem; }
+  .seg__btn { min-height: 44px; padding: 9px 6px; }
+  .search__clear { width: 40px; height: 40px; }
+  .linkbtn { min-height: 44px; padding: 6px 10px; }
+  .toast__act { min-height: 40px; padding: 4px 12px; }
+  .hosts summary { padding: 10px 0; }
+  .cmd__copy { width: 40px; height: 40px; }
+}
+
+@media (max-width: 400px) {
+  .brand__name { display: none; }
+  .topbar__inner { gap: 8px; }
+  .nav__item { padding: 6px 12px; }
+}
+
+@media (max-width: 380px) {
+  .nav__count { display: none; }
+}
+
+@media (max-width: 340px) {
+  .topbar__inner { padding: 0 12px; gap: 6px; }
+  .nav__item { padding: 6px 8px; font-size: 0.8125rem; }
+  .iconbtn { width: 44px; height: 44px; }
+  .topbar__actions { gap: 4px; }
+}
+
+@media (max-width: 560px) {
+  .brand__mark { width: 28px; height: 28px; }
+  .nav__item { font-size: 0.8125rem; }
+  .card__metrics { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; }
+  .card__metrics .metric { flex: 1 1 92px; min-width: 0; }
+  .card__metrics .metric:first-child { flex: 1.3 1 120px; }
+  .card__metrics .metric--end { margin-left: auto; }
+  .card { min-width: 0; }
+  .cards { min-width: 0; }
+  .billing { padding: 16px 16px 14px; }
+  .billing__grid { grid-template-columns: 1fr; }
+  .billing__cell { border-left: 0; padding: 10px 0 8px; border-top: 1px solid var(--line); display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .billing__cell:first-child { border-top: 0; }
+  .billing__val { margin-top: 0; }
+  .billing__table th, .billing__table td { padding: 8px 4px; font-size: 0.75rem; }
+  .form { padding: 16px; }
+  .blockitem { padding: 12px 16px; }
+  .blocklist__head { padding: 12px 16px; }
+  .state { padding: 32px 14px 28px; }
+  .tri__cell { padding: 10px 10px; }
+  .tri__val { font-size: 0.9375rem; }
+  .ident__ip { font-size: 1.1875rem; }
+  .foot { padding: 16px 16px calc(24px + env(safe-area-inset-bottom)); }
+}
+
+/* ==========================================================================
+   偏好：减少动态效果 / 高对比
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .sk::after { display: none; }
+  .progress span { left: 0; width: 100%; opacity: 0.55; }
+  .view { animation: none; }
+}
+
+@media (forced-colors: active) {
+  .glass, .topbar, .dialog, .menu, .popover, .toast { background: Canvas; border: 1px solid CanvasText; }
+  .badge, .chip, .port, .modechip { border: 1px solid CanvasText; }
+  :focus-visible { outline: 3px solid Highlight; }
+}'''
+WEB_JS = r'''/* 流量台 · liuliang 网页控制台（无依赖 Vanilla JS，配合 Python 标准库服务端） */
+(() => {
+  'use strict';
+
+  const CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+  const reduceMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ---------------- 图标（Lucide 风格内联 SVG：24×24、1.75 描边、圆角端点） ---------------- */
+  const ICONS = {
+    refresh: '<path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/>',
+    search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>',
+    x: '<path d="M6 6l12 12M18 6 6 18"/>',
+    chevronDown: '<path d="m6 9 6 6 6-6"/>',
+    chevronRight: '<path d="m9 6 6 6-6 6"/>',
+    arrowUp: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
+    more: '<circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/>',
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
+    check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    shield: '<path d="M12 3 19 6v5c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/>',
+    shieldOff: '<path d="M12 3 19 6v5c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6z"/><path d="m9 9 6 6M15 9l-6 6"/>',
+    activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+    inbox: '<path d="M4 13l2.5-8h11L20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M4 13h5l1.5 3h3L15 13h5"/>',
+    alert: '<path d="M12 4 21 20H3z"/><path d="M12 10v4"/><path d="M12 17.5h.01"/>',
+    eyeOff: '<path d="M3 3l18 18"/><path d="M10.6 5.2A9.8 9.8 0 0 1 12 5c5 0 9 4.5 10 7-.4 1-1.3 2.5-2.7 3.8"/><path d="M6.6 6.8C4.6 8.2 2.9 10.4 2 12c1 2.5 5 7 10 7 1.6 0 3.1-.4 4.4-1.1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
+    undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 0 1 0 12h-3"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    pin: '<path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>'
+  };
+  const icon = (name, cls) => `<svg${cls ? ` class="${cls}"` : ''} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+  const BRAND_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 7h12M6 12h8M6 17h4"/></svg>';
+
+  /* ---------------- 小工具（与终端输出口径一致） ---------------- */
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
+
+  function fmtBytes(n) {
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let v = Math.max(0, Number(n) || 0);
+    let i = 0;
+    for (; i < units.length - 1; i++) {
+      if (v < 1024) break;
+      v /= 1024;
+    }
+    const q = units[i];
+    if (q === 'B' || v >= 10) return Math.round(v) + ' ' + q;
+    return v.toFixed(1) + ' ' + q;
+  }
+
+  function ago(seconds) {
+    const s = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (s < 60) return '刚刚';
+    if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+    if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+    return Math.floor(s / 86400) + ' 天前';
+  }
+
+  const fmtInt = (n) => Number(n || 0).toLocaleString('zh-CN');
+
+  function cidrSize(target) {
+    const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(target);
+    if (!m) return '';
+    const p = parseInt(m[2], 10);
+    if (p < 0 || p > 32) return '';
+    const n = Math.pow(2, 32 - p);
+    return n >= 1024 ? '约 ' + fmtInt(n) + ' 个地址' : n + ' 个地址';
+  }
+
+  /* ---------------- 状态 ---------------- */
+  const state = {
+    view: 'traffic',
+    scope: 'default',
+    kind: 'all',
+    sort: 'recent',
+    sortDir: 'desc',
+    q: '',
+    cache: {},
+    data: null,
+    dataAt: 0,
+    loading: false,
+    bgLoading: false,
+    error: null,
+    sheet: null,
+    dialog: null,
+    menu: null,
+    about: false,
+    toasts: [],
+    formError: '',
+    formValue: '',
+    lastFocus: null,
+    _overviewReq: null,
+    _sheetReq: null
+  };
+  let toastSeq = 0;
+
+  /* ---------------- API ---------------- */
+  async function api(path) {
+    let res;
+    try {
+      res = await fetch(path, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+    } catch (e) {
+      throw new Error('无法连接到 liuliang 服务，请确认终端里的 liuliang --serve 仍在运行');
+    }
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      const err = new Error((body && (body.error || body.message)) || '请求失败（HTTP ' + res.status + '）');
+      err.status = res.status;
+      err.body = body;
+      throw err;
+    }
+    return body;
+  }
+
+  async function postBlock(target, unblock) {
+    let res;
+    try {
+      res = await fetch('/api/block', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': CSRF, Accept: 'application/json' },
+        body: JSON.stringify({ target: target, unblock: !!unblock })
+      });
+    } catch (e) {
+      throw new Error('无法连接到 liuliang 服务');
+    }
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !body || !body.ok) {
+      throw new Error((body && body.error) || '操作失败（HTTP ' + res.status + '）');
+    }
+    return body;
+  }
+
+  /* ---------------- 焦点保持 ---------------- */
+  function preserveFocus(fn) {
+    const active = document.activeElement;
+    let fid = null, s0 = null, s1 = null, scrolled = null;
+    if (active && active.closest) {
+      const holder = active.closest('[data-fid]');
+      if (holder) fid = holder.getAttribute('data-fid');
+      if (active.tagName === 'INPUT') {
+        try { s0 = active.selectionStart; s1 = active.selectionEnd; } catch (e) { /* noop */ }
+      }
+    }
+    fn();
+    if (fid) {
+      const el = document.querySelector('[data-fid="' + (window.CSS && CSS.escape ? CSS.escape(fid) : fid) + '"]');
+      if (el && el !== document.activeElement) {
+        try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+        if (s0 !== null && el.tagName === 'INPUT') {
+          try { el.setSelectionRange(s0, s1); } catch (e) { /* noop */ }
+        }
+      }
+    }
+    return scrolled;
+  }
+
+  /* ---------------- 渲染后的样式变量 / 进度条宽度（CSP：不用内联 style 属性） ---------------- */
+  function setVars(root) {
+    $$('.seg', root).forEach((el) => {
+      const idx = { default: 0, web: 1, all: 2 }[state.scope] || 0;
+      el.style.setProperty('--seg-index', String(idx));
+      el.style.setProperty('--seg-count', '3');
+    });
+    $$('.nav', root).forEach((el) => {
+      el.style.setProperty('--nav-count', '2');
+      el.style.setProperty('--nav-index', state.view === 'blocked' ? '1' : '0');
+    });
+  }
+  function applyBars(root) {
+    $$('[data-w]', root).forEach((el) => {
+      const n = clamp(parseFloat(el.getAttribute('data-w')) || 0, 0, 100);
+      el.style.width = n + '%';
+    });
+  }
+  function updateRelativeTimes(root) {
+    const now = Date.now();
+    $$('.js-ago', root).forEach((el) => {
+      const base = parseFloat(el.getAttribute('data-age')) || 0;
+      const at = parseFloat(el.getAttribute('data-at')) || now;
+      el.textContent = ago(base + (now - at) / 1000);
+    });
+    $$('.js-updated', root).forEach((el) => {
+      const base = parseFloat(el.getAttribute('data-age')) || 0;
+      const at = parseFloat(el.getAttribute('data-at')) || now;
+      const secs = base + (now - at) / 1000;
+      el.textContent = ago(secs);
+    });
+    $$('.js-stale', root).forEach((el) => {
+      const base = parseFloat(el.getAttribute('data-age')) || 0;
+      const at = parseFloat(el.getAttribute('data-at')) || now;
+      el.hidden = (base + (now - at) / 1000) <= 180;
+    });
+  }
+
+  /* ---------------- 轻提示 ---------------- */
+  function toast(msg, opts) {
+    const o = opts || {};
+    while (state.toasts.length >= 3) {
+      const old = state.toasts.shift();
+      if (old && old.timer) clearTimeout(old.timer);
+    }
+    const t = { id: ++toastSeq, msg: msg, type: o.type || 'ok', action: o.action || null, timer: null, leaving: false };
+    state.toasts.push(t);
+    renderToasts();
+    t.timer = setTimeout(() => dismissToast(t.id), o.duration || 4800);
+  }
+  function dismissToast(id) {
+    const t = state.toasts.find((x) => x.id === id);
+    if (!t || t.leaving) return;
+    if (t.timer) clearTimeout(t.timer);
+    t.leaving = true;
+    renderToasts();
+    setTimeout(() => {
+      state.toasts = state.toasts.filter((x) => x.id !== id);
+      renderToasts();
+    }, reduceMotion() ? 0 : 190);
+  }
+  function renderToasts() {
+    const root = $('#toast-root');
+    if (!root) return;
+    root.innerHTML = state.toasts.map((t) => {
+      const ic = t.type === 'danger' ? 'alert' : t.type === 'info' ? 'info' : 'check';
+      return `<div class="toast glass glass--strong glass-edge${t.leaving ? ' is-leaving' : ''}" data-toast="${t.id}" role="status">
+        ${icon(ic, 'toast__icon' + (t.type === 'danger' ? ' toast__icon--danger' : ''))}
+        <span class="toast__msg">${esc(t.msg)}</span>
+        ${t.action ? `<button class="toast__act" type="button" data-action="toast-act" data-id="${t.id}">${esc(t.action.label)}</button>` : ''}
+      </div>`;
+    }).join('');
+  }
+
+  /* ---------------- 剪贴板 ---------------- */
+  function copyText(text) {
+    const done = () => toast('已复制 ' + text);
+    const fallback = () => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      document.body.removeChild(ta);
+      if (!ok) throw new Error('copy failed');
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {
+        try { fallback(); done(); } catch (e) { toast('复制失败，请手动选择复制', { type: 'danger' }); }
+      });
+    } else {
+      try { fallback(); done(); } catch (e) { toast('复制失败，请手动选择复制', { type: 'danger' }); }
+    }
+  }
+
+  /* ==========================================================================
+     外壳
+     ========================================================================== */
+  function buildShell() {
+    const app = $('#app');
+    app.innerHTML = `
+    <a class="skip-link" href="#main">跳到主要内容</a>
+    <header class="topbar glass" id="topbar">
+      <div class="topbar__inner">
+        <div class="brand">
+          <span class="brand__mark" aria-hidden="true">${BRAND_SVG}</span>
+          <span class="brand__name">流量台</span>
+          <span class="brand__sub">liuliang</span>
+        </div>
+        <nav class="nav" aria-label="主导航">
+          <span class="nav__thumb" aria-hidden="true"></span>
+          <a class="nav__item" href="?view=traffic" data-nav="traffic" data-fid="nav-traffic">流量总览</a>
+          <a class="nav__item" href="?view=blocked" data-nav="blocked" data-fid="nav-blocked">屏蔽名单<span class="nav__count" id="nav-blocked-count" hidden></span></a>
+        </nav>
+        <div class="topbar__actions">
+          <button class="iconbtn iconbtn--glass" type="button" id="btn-refresh" data-action="refresh" data-fid="refresh" aria-label="刷新数据" title="刷新数据">${icon('refresh')}</button>
+          <button class="iconbtn iconbtn--glass" type="button" id="btn-about" data-action="about" data-fid="about" aria-label="说明与终端命令" aria-haspopup="dialog" aria-expanded="false" aria-controls="about-pop" title="说明与终端命令">${icon('info')}</button>
+        </div>
+      </div>
+      <div class="progress" id="progress" aria-hidden="true"><span></span></div>
+    </header>
+    <main id="main" class="page" tabindex="-1">
+      <section id="view-traffic" class="view" aria-label="流量总览"></section>
+      <section id="view-blocked" class="view" aria-label="屏蔽名单" hidden></section>
+    </main>
+    <footer class="foot" id="foot"></footer>`;
+    document.body.insertAdjacentHTML('beforeend', '<div id="popover-root"></div><div id="overlay-root"></div><div id="toast-root" class="toasts" role="region" aria-label="通知" aria-live="polite"></div>');
+    setVars(app);
+  }
+
+  function blockedData() {
+    return (state.cache.default && state.cache.default.data) || (state.view === 'blocked' ? state.data : null);
+  }
+
+  function syncChrome() {
+    const idx = state.view === 'blocked' ? 1 : 0;
+    $$('.nav').forEach((el) => el.style.setProperty('--nav-index', String(idx)));
+    $$('.nav__item').forEach((a) => {
+      if (a.dataset.nav === state.view) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
+    const d = blockedData() || state.data;
+    const count = d && d.blocked_list ? d.blocked_list.length : 0;
+    const badge = $('#nav-blocked-count');
+    if (badge) {
+      badge.textContent = count > 0 ? String(count) : '';
+      badge.hidden = count <= 0;
+    }
+    const prog = $('#progress');
+    if (prog) prog.classList.toggle('is-on', !!state.bgLoading);
+    const btn = $('#btn-refresh');
+    if (btn) {
+      btn.classList.toggle('is-busy', !!state.bgLoading);
+      btn.disabled = !!state.bgLoading;
+    }
+    const about = $('#btn-about');
+    if (about) about.setAttribute('aria-expanded', state.about ? 'true' : 'false');
+    const main = $('#main');
+    if (main) main.setAttribute('aria-busy', state.loading ? 'true' : 'false');
+  }
+
+  function renderFoot() {
+    const el = $('#foot');
+    if (!el) return;
+    const d = state.data;
+    const ver = d && d.version ? d.version : '';
+    el.innerHTML = `
+      <div class="foot__group">
+        <span>流量台${ver ? ' · liuliang v' + esc(ver) : ''}</span>
+        <span>每 60 秒采样一次</span>
+        <span>流量记录保留 8 天</span>
+        <span>只统计字节数、端口、域名和归属地，不保存上网内容</span>
+      </div>
+      <div class="foot__group">
+        <span>终端里也能看：<code>liuliang</code></span>
+        <span><code>liuliang --doctor</code> 自检</span>
+      </div>`;
+  }
+
+  /* ==========================================================================
+     路由
+     ========================================================================== */
+  function parseUrl() {
+    const p = new URLSearchParams(location.search);
+    const scopes = ['default', 'web', 'all'];
+    return {
+      view: p.get('view') === 'blocked' ? 'blocked' : 'traffic',
+      scope: scopes.includes(p.get('scope')) ? p.get('scope') : 'default',
+      ip: p.get('ip') || ''
+    };
+  }
+  function pushUrl(opts) {
+    const p = new URLSearchParams();
+    if (state.view === 'blocked') p.set('view', 'blocked');
+    if (state.scope !== 'default') p.set('scope', state.scope);
+    if (state.sheet) p.set('ip', state.sheet.ip);
+    const qs = p.toString();
+    const url = location.pathname + (qs ? '?' + qs : '');
+    try {
+      history[(opts && opts.replace) ? 'replaceState' : 'pushState']({}, '', url);
+    } catch (e) { /* file:// 等环境忽略 */ }
+  }
+
+  function navigate(view) {
+    if (state.view === view) return;
+    state.view = view;
+    pushUrl();
+    render();
+    try { window.scrollTo({ top: 0, behavior: 'auto' }); } catch (e) { /* noop */ }
+    const main = $('#main');
+    if (main) { try { main.focus({ preventScroll: true }); } catch (e) { /* noop */ } }
+  }
+
+  /* ==========================================================================
+     数据加载
+     ========================================================================== */
+  const scopeQuery = (scope) => (scope === 'web' ? '?web=1' : scope === 'all' ? '?all=1' : '');
+
+  async function loadOverview(scope, opts) {
+    const o = opts || {};
+    if (state._overviewReq === scope && !o.force) return;
+    state._overviewReq = scope;
+    const cached = state.cache[scope];
+    const keep = !!(o.silent || o.keep);
+    if (!cached && !keep && state.view === 'traffic' && state.scope === scope) {
+      state.loading = true;
+      state.error = null;
+      render();
+    }
+    if (keep) {
+      state.bgLoading = true;
+      syncChrome();
+    }
+    try {
+      const data = await api('/api/overview' + scopeQuery(scope));
+      const at = Date.now();
+      state.cache[scope] = { data: data, at: at };
+      if (state.view === 'traffic' && state.scope === scope) {
+        preserveFocus(() => {
+          state.data = data;
+          state.dataAt = at;
+          state.error = null;
+          state.loading = false;
+          render();
+        });
+      } else if (state.view === 'blocked' && scope === 'default') {
+        preserveFocus(() => render());
+      }
+      if (o.manual) {
+        const upd = data.updated;
+        toast(upd ? '已刷新 · 数据更新于 ' + upd.stamp : '已刷新');
+      }
+    } catch (e) {
+      if (state.view === 'traffic' && state.scope === scope && !state.cache[scope]) {
+        state.error = e.message || '读取失败';
+        state.loading = false;
+        render();
+      } else if (!o.quiet) {
+        toast('刷新失败：' + (e.message || '读取失败'), { type: 'danger' });
+      }
+    } finally {
+      if (state._overviewReq === scope) state._overviewReq = null;
+      state.loading = false;
+      state.bgLoading = false;
+      syncChrome();
+    }
+  }
+
+  function ensureBlockedData() {
+    if (!state.cache.default) loadOverview('default', { quiet: true });
+  }
+
+  async function loadSheet(ip, all, opts) {
+    const o = opts || {};
+    if (state._sheetReq === ip) return;
+    state._sheetReq = ip;
+    if (state.sheet && state.sheet.ip === ip && !o.silent) {
+      state.sheet.loading = true;
+      state.sheet.error = null;
+      renderOverlay();
+    }
+    try {
+      const data = await api('/api/ip/' + encodeURIComponent(ip) + (all ? '?all=1' : ''));
+      if (!state.sheet || state.sheet.ip !== ip) return;
+      state.sheet.data = data;
+      state.sheet.error = null;
+      state.sheet.all = !!all;
+    } catch (e) {
+      if (!state.sheet || state.sheet.ip !== ip) return;
+      if (!o.silent || !state.sheet.data) state.sheet.error = e.message || '读取访问明细失败';
+    } finally {
+      if (state._sheetReq === ip) state._sheetReq = null;
+      if (state.sheet && state.sheet.ip === ip) {
+        state.sheet.loading = false;
+        renderOverlay();
+      }
+    }
+  }
+
+  function invalidateAndRefresh() {
+    state.cache = {};
+    const scope = state.view === 'blocked' ? 'default' : state.scope;
+    loadOverview(scope, { silent: true, quiet: true, force: true });
+    if (state.sheet) {
+      const s = state.sheet;
+      setTimeout(() => { if (state.sheet && state.sheet.ip === s.ip) loadSheet(s.ip, s.all, { silent: true }); }, 0);
+    }
+  }
+
+  function manualRefresh() {
+    if (state.bgLoading || state.loading) return;
+    state.cache = {};
+    const scope = state.view === 'blocked' ? 'default' : state.scope;
+    loadOverview(scope, { silent: true, manual: true, force: true });
+    if (state.sheet) loadSheet(state.sheet.ip, state.sheet.all, { silent: true });
+  }
+
+  /* ==========================================================================
+     总览：筛选 / 排序
+     ========================================================================== */
+  function searchFilter(rows) {
+    const q = state.q.trim().toLowerCase();
+    if (!q) return rows.slice();
+    const toks = q.split(/\s+/).filter(Boolean);
+    return rows.filter((r) => {
+      const hay = [r.full_ip, r.display, r.city, r.isp, r.kind, r.is_hy ? 'hy2 节点' : '', (r.ports || []).join(' ')].join(' ').toLowerCase();
+      return toks.every((t) => hay.includes(t));
+    });
+  }
+  function visibleRows(d) {
+    let rows = searchFilter(d.rows);
+    if (state.kind === 'node') rows = rows.filter((r) => r.has_node);
+    else if (state.kind === 'site') rows = rows.filter((r) => r.has_site);
+    const dir = state.sortDir === 'asc' ? 1 : -1;
+    const s = state.sort;
+    rows.sort((a, b) => {
+      if (s === 'week') return dir * (a.week - b.week) || b.last_seen - a.last_seen;
+      if (s === 'day') return dir * (a.day - b.day) || b.week - a.week;
+      return dir * (a.last_seen - b.last_seen) || b.week - a.week;
+    });
+    return rows;
+  }
+  const isMixed = (d) => d.rows.some((r) => r.has_node) && d.rows.some((r) => r.has_site);
+
+  function setScope(scope) {
+    if (state.scope === scope) return;
+    state.scope = scope;
+    state.kind = 'all';
+    state.error = null;
+    pushUrl({ replace: true });
+    const c = state.cache[scope];
+    state.data = c ? c.data : null;
+    state.dataAt = c ? c.at : 0;
+    state.loading = !c;
+    render();
+    if (!c) loadOverview(scope);
+    else window.scrollTo({ top: 0, behavior: 'auto' });
+    try { const m = $('#main'); if (m) m.focus({ preventScroll: true }); } catch (e) { /* noop */ }
+  }
+  function setKind(kind) {
+    state.kind = kind;
+    renderTrafficBody();
+  }
+  function setSort(field, dir) {
+    if (dir) { state.sort = field; state.sortDir = dir; }
+    else if (state.sort === field) { state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc'; }
+    else { state.sort = field; state.sortDir = 'desc'; }
+    renderTrafficBody();
+  }
+  function clearSearch(focus) {
+    state.q = '';
+    const input = $('#search-input');
+    if (input) {
+      input.value = '';
+      const clr = $('.search__clear');
+      if (clr) clr.hidden = true;
+      if (focus) input.focus();
+    }
+    renderTrafficBody();
+  }
+  function resetFilters() {
+    state.q = '';
+    state.kind = 'all';
+    state.sort = 'recent';
+    state.sortDir = 'desc';
+    renderTraffic();
+  }
+
+  /* ==========================================================================
+     总览：HTML 拼装
+     ========================================================================== */
+  function eyebrowHtml(d) {
+    const ports = d.scope && d.scope.ports && d.scope.ports.length ? '端口 ' + d.scope.ports.join(', ') : '';
+    return `<div class="eyebrow"><span>近 7 天</span><span class="eyebrow__dot"></span><span>${esc(d.title)}</span>${ports ? `<span class="eyebrow__dot"></span><span class="eyebrow__ports">${esc(ports)}</span>` : ''}</div>`;
+  }
+
+  function statePanelHtml(o) {
+    const list = o.list && o.list.length
+      ? `<ul class="state__list">${o.list.map((x) => `<li>${x}</li>`).join('')}</ul>` : '';
+    const cmd = o.cmd
+      ? `<div class="cmd"><code>${esc(o.cmd)}</code><button class="cmd__copy" type="button" data-action="copy" data-copy="${esc(o.cmd)}" aria-label="复制命令 ${esc(o.cmd)}" title="复制命令">${icon('copy')}</button></div>` : '';
+    return `<div class="state${o.inline ? ' state--inline' : ''}">
+      <div class="state__icon${o.tone ? ' state__icon--' + o.tone : ''}">${icon(o.icon || 'inbox')}</div>
+      <h2 class="state__title">${esc(o.title)}</h2>
+      ${o.text ? `<p class="state__text">${o.text}</p>` : ''}
+      ${list}${cmd}
+      ${o.actions ? `<div class="state__actions">${o.actions}</div>` : ''}
+    </div>`;
+  }
+
+  function skeletonView() {
+    const skRow = `<tr class="skrow"><td><div class="sk sk--w55"></div></td><td><div class="sk sk--w40"></div></td><td><div class="sk sk--w25"></div></td><td><div class="sk sk--w40"></div></td><td><div class="sk sk--w55"></div></td><td><div class="sk sk--w40"></div></td></tr>`;
+    const skCard = `<div class="skcard"><div class="sk sk--w55"></div><div class="sk sk--w40"></div><div class="sk sk--w85"></div></div>`;
+    return `<header class="masthead">
+        <div class="sk sk--w25"></div>
+        <div class="sk sk--title" aria-hidden="true"></div>
+        <p class="sr-only" role="status">正在加载流量数据…</p>
+        <div class="kpis">
+          <div class="kpi kpi--hero"><div class="sk sk--w25"></div><div class="sk sk--kpi"></div><div class="sk sk--w40"></div></div>
+          <div class="kpi"><div class="sk sk--w40"></div><div class="sk sk--kpi2"></div><div class="sk sk--w55"></div></div>
+          <div class="kpi"><div class="sk sk--w40"></div><div class="sk sk--kpi2"></div><div class="sk sk--w55"></div></div>
+          <div class="kpi"><div class="sk sk--w40"></div><div class="sk sk--kpi2"></div><div class="sk sk--w55"></div></div>
+        </div>
+      </header>
+      <div class="controls"><div class="sk sk--seg"></div><div class="sk sk--input"></div></div>
+      <div class="panel table-panel sk-table"><table class="ledger"><tbody>${skRow.repeat(6)}</tbody></table></div>
+      <div class="sk-cards">${skCard.repeat(4)}</div>`;
+  }
+
+  function errorView() {
+    return `<header class="masthead"><h1 class="masthead__title" id="page-title">流量总览</h1></header>
+      <div class="panel statewrap">${statePanelHtml({
+        tone: 'danger', icon: 'alert', title: '读取流量数据失败', text: esc(state.error || '未知错误'),
+        list: ['确认终端里的 liuliang --serve 仍在运行。', '也可以在 VPS 上直接运行 liuliang 查看终端表格。'],
+        actions: `<button class="btn btn--primary" type="button" data-action="retry" data-fid="retry">${icon('refresh')}重试</button>`,
+        cmd: 'liuliang --serve'
+      })}</div>`;
+  }
+
+  function kpisHtml(d) {
+    const t = d.totals;
+    const up = d.updated;
+    const dayPct = t.week > 0 ? Math.min(100, Math.round(t.day * 100 / t.week)) : 0;
+    const activeN = d.rows.filter((r) => r.active).length;
+    let cap1 = t.unit === '个节点' ? `${t.count} 个节点` : `${t.count} 个 IP`;
+    if (t.show_kind) cap1 += ` · 节点 ${t.nodes} · 网站 ${t.sites}`;
+    const upAt = up ? state.dataAt : 0;
+    const updHtml = up
+      ? `<div class="kpi__value kpi__value--text"><span class="js-updated" data-age="${Math.round(up.age)}" data-at="${upAt}">${esc(ago(up.age))}</span></div>
+         <div class="kpi__cap"><span class="mono">${esc(up.stamp)}</span> 更新 <span class="kpi__stale js-stale" data-age="${Math.round(up.age)}" data-at="${upAt}"${up.stale ? '' : ' hidden'}>${icon('alert')}可能滞后</span></div>`
+      : `<div class="kpi__value kpi__value--text">—</div><div class="kpi__cap">后台尚未采样</div>`;
+    return `<dl class="kpis">
+      <div class="kpi kpi--hero"><dt class="kpi__label">近 7 天总流量</dt><dd><div class="kpi__value">${fmtBytes(t.week)}</div><div class="kpi__cap">${esc(cap1)}</div></dd></div>
+      <div class="kpi"><dt class="kpi__label">近 24 小时</dt><dd><div class="kpi__value">${fmtBytes(t.day)}</div><div class="kpi__cap">占近 7 天的 ${dayPct}%</div></dd></div>
+      <div class="kpi"><dt class="kpi__label">近 1 小时活跃</dt><dd><div class="kpi__value">${activeN}<span class="kpi__unit"> 个</span></div><div class="kpi__cap">按最近使用时间倒序</div></dd></div>
+      <div class="kpi"><dt class="kpi__label">数据更新</dt><dd>${updHtml}</dd></div>
+    </dl>`;
+  }
+
+  function controlsHtml(d) {
+    const mixed = isMixed(d);
+    const base = searchFilter(d.rows);
+    const counts = { all: base.length, node: base.filter((r) => r.has_node).length, site: base.filter((r) => r.has_site).length };
+    const seg = ['default', 'web', 'all'].map((s, i) => {
+      const label = { default: '正常流量', web: '网站访客', all: '含隐藏项' }[s];
+      const title = {
+        default: '默认视图：自动隐藏扫描 IP、小流量、Cloudflare 节点与已屏蔽 IP',
+        web: '只看走网站端口的访客（等同 liuliang --web）',
+        all: '显示全部记录，包括被隐藏的（等同 liuliang --all）'
+      }[s];
+      return `<button class="seg__btn" type="button" data-action="scope" data-scope="${s}" data-fid="seg-${s}" aria-pressed="${state.scope === s}" title="${title}">${label}</button>`;
+    }).join('');
+    const chip = (k, label) => `<button class="chip" type="button" data-action="kind" data-kind="${k}" data-fid="kind-${k}" aria-pressed="${state.kind === k}">${label}<span class="chip__n">${counts[k]}</span></button>`;
+    const sortOpt = (v, label) => `<option value="${v}"${state.sort === v ? ' selected' : ''}>${label}</option>`;
+    return `
+      <div class="seg" role="group" aria-label="查看范围"><span class="seg__thumb" aria-hidden="true"></span>${seg}</div>
+      <div class="search">
+        <span class="search__icon">${icon('search')}</span>
+        <input class="search__input" id="search-input" type="search" inputmode="search" autocomplete="off" spellcheck="false" placeholder="搜索 IP、城市、端口" aria-label="搜索 IP、城市或端口" value="${esc(state.q)}" data-fid="search">
+        <button class="search__clear" type="button" data-action="clear-search" aria-label="清除搜索" data-fid="search-clear"${state.q ? '' : ' hidden'}>${icon('x')}</button>
+      </div>
+      <div class="chips" role="group" aria-label="按类型筛选"${mixed ? '' : ' hidden'}>
+        ${chip('all', '全部')}${chip('node', '节点')}${chip('site', '网站')}
+      </div>
+      <label class="sortsel" for="sort-select"><span>排序</span><span class="selectwrap">
+        <select id="sort-select" data-fid="sort" aria-label="排序方式">${sortOpt('recent', '最近使用')}${sortOpt('week', '近 7 天流量')}${sortOpt('day', '近 24 小时流量')}</select>${icon('chevronDown')}
+      </span></label>`;
+  }
+
+  function portChips(ports) {
+    if (!ports || !ports.length) return '<span class="port--none">—</span>';
+    const shown = ports.slice(0, 2).map((p) => `<span class="port">${esc(String(p))}</span>`).join('');
+    const more = ports.length > 2 ? `<span class="port port--more" title="全部端口：${esc(ports.join(', '))}">+${ports.length - 2}</span>` : '';
+    return shown + more;
+  }
+
+  function badgesHtml(r, compact) {
+    const out = [];
+    if (r.is_cf) out.push('<span class="badge badge--cf">CF 节点</span>');
+    if (r.has_node && !r.is_cf) out.push('<span class="badge">节点</span>');
+    if (r.has_site) out.push('<span class="badge badge--site">网站</span>');
+    if (r.blocked) out.push(`<span class="badge badge--blocked">${compact ? '' : icon('shield')}已屏蔽</span>`);
+    return out.length ? `<span class="badges">${out.join('')}</span>` : '';
+  }
+
+  function idHtml(r) {
+    if (r.is_hy) {
+      return `<span class="hy-name">${esc(r.city || 'hy2 节点')}</span><span class="hy-sub">${esc(r.display)}</span>`;
+    }
+    return `<span class="ip mono" title="${esc(r.full_ip)}">${esc(r.display)}</span>`;
+  }
+
+  function tableHtml(rows, d) {
+    const sortBtn = (field, label, extraCls) => {
+      const active = state.sort === field;
+      return `<button class="thbtn${extraCls ? ' ' + extraCls : ''}" type="button" data-action="sort-col" data-sort="${field}" data-fid="sort-${field}" data-active="${active}" data-dir="${active ? state.sortDir : 'desc'}">${label}${icon('arrowUp', 'sortmark')}</button>`;
+    };
+    const ariaSort = (field) => (state.sort === field ? (state.sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
+    const body = rows.map((r) => {
+      const weekCls = 'weeknum' + (r.heavy && !r.dim ? ' weeknum--heavy' : '');
+      const agoCls = 'ago js-ago' + (r.active && !r.dim ? ' ago--active' : '');
+      return `<tr class="row${r.dim ? ' row--dim' : ''}" data-ip="${esc(r.full_ip)}">
+        <td class="c-id"><button class="idbtn" type="button" data-action="open" data-ip="${esc(r.full_ip)}" data-fid="row-${esc(r.full_ip)}" aria-label="查看 ${esc(r.full_ip)} 的访问明细"><span class="idline">${idHtml(r)}${badgesHtml(r)}</span></button></td>
+        <td class="c-loc"><span class="loc" title="${esc(r.city)}">${esc(r.city)}</span>${r.isp ? `<span class="isp" title="${esc(r.isp)}">${esc(r.isp)}</span>` : ''}</td>
+        <td class="c-port">${portChips(r.ports)}</td>
+        <td class="num${r.day_hot && !r.dim ? ' day-hot' : ''}">${fmtBytes(r.day)}</td>
+        <td class="num c-week"><span class="${weekCls}">${fmtBytes(r.week)}</span><span class="weekmeta"><span class="weekbar" aria-hidden="true"><i data-w="${r.week_pct}"${r.heavy && !r.dim ? ' class="is-heavy"' : ''}></i></span><span class="weekpct">${r.week_pct}%</span></span></td>
+        <td class="c-last"><span class="${agoCls}" data-age="${Math.round(r.age)}" data-at="${state.dataAt}" title="${esc(r.last_abs)}">${ago(r.age)}</span></td>
+        <td class="c-act"><button class="rowmenu" type="button" data-action="menu" data-ip="${esc(r.full_ip)}" data-fid="menu-${esc(r.full_ip)}" aria-label="${esc(r.full_ip)} 的更多操作" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button></td>
+      </tr>`;
+    }).join('');
+    return `<table class="ledger">
+      <caption class="sr-only">流量明细表，当前 ${rows.length} 条，按${state.sort === 'recent' ? '最近使用' : state.sort === 'week' ? '近 7 天流量' : '近 24 小时流量'}${state.sortDir === 'asc' ? '升序' : '降序'}排列</caption>
+      <thead><tr>
+        <th scope="col">IP / 节点</th>
+        <th scope="col">位置</th>
+        <th scope="col">端口</th>
+        <th scope="col" class="num" aria-sort="${ariaSort('day')}">${sortBtn('day', '近 24 小时')}</th>
+        <th scope="col" class="num" aria-sort="${ariaSort('week')}">${sortBtn('week', '近 7 天 · 占比')}</th>
+        <th scope="col" class="num c-last" aria-sort="${ariaSort('recent')}">${sortBtn('recent', '最近使用')}</th>
+        <th scope="col" class="c-act"><span class="sr-only">操作</span></th>
+      </tr></thead>
+      <tbody>${body}</tbody>
+    </table>`;
+  }
+
+  function cardsHtml(rows) {
+    return rows.map((r) => {
+      const weekCls = 'metric__value metric__value--lg' + (r.heavy && !r.dim ? ' metric__value--heavy' : '');
+      const agoCls = 'metric__value js-ago' + (r.active && !r.dim ? ' metric__value--active' : '');
+      return `<div class="card${r.dim ? ' card--dim' : ''}" data-ip="${esc(r.full_ip)}">
+        <div class="card__top">
+          <button class="card__id idbtn" type="button" data-action="open" data-ip="${esc(r.full_ip)}" data-fid="card-${esc(r.full_ip)}" aria-label="查看 ${esc(r.full_ip)} 的访问明细">
+            <span class="idline">${r.is_hy ? `<span class="hy-name">${esc(r.city || 'hy2 节点')}</span>` : `<span class="ip mono card__ip">${esc(r.display)}</span>`}${badgesHtml(r, true)}</span>
+            <span class="card__loc">${r.is_hy ? `<span>${esc(r.display)}</span>` : ''}<span>${esc(r.city)}</span>${r.isp ? `<span>${esc(r.isp)}</span>` : ''}</span>
+          </button>
+          <button class="rowmenu card__menu" type="button" data-action="menu" data-ip="${esc(r.full_ip)}" data-fid="card-menu-${esc(r.full_ip)}" aria-label="${esc(r.full_ip)} 的更多操作" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
+        </div>
+        <div class="card__metrics">
+          <div class="metric"><div class="metric__label">近 7 天 · ${r.week_pct}%</div><div class="${weekCls}">${fmtBytes(r.week)}</div><div class="weekbar" aria-hidden="true"><i data-w="${r.week_pct}"${r.heavy && !r.dim ? ' class="is-heavy"' : ''}></i></div></div>
+          <div class="metric"><div class="metric__label">近 24 小时</div><div class="metric__value${r.day_hot && !r.dim ? ' metric__value--heavy' : ''}">${fmtBytes(r.day)}</div></div>
+          <div class="metric metric--end"><div class="metric__label">最近使用</div><div class="${agoCls}" data-age="${Math.round(r.age)}" data-at="${state.dataAt}" title="${esc(r.last_abs)}">${ago(r.age)}</div></div>
+        </div>
+        <div class="card__foot">${portChips(r.ports)}<span class="card__hint" aria-hidden="true">查看明细 ›</span></div>
+      </div>`;
+    }).join('');
+  }
+
+  function hiddenbarHtml(d) {
+    if (!d.hidden || !d.hidden.parts || !d.hidden.parts.length) return '';
+    return `<div class="hiddenbar panel">
+      <div class="hiddenbar__text">${icon('eyeOff')}<span>${esc(d.hidden.text)}</span></div>
+      <button class="linkbtn" type="button" data-action="scope" data-scope="all" data-fid="hidden-all">查看全部（含隐藏项）${icon('chevronRight')}</button>
+    </div>`;
+  }
+
+  function notesHtml(d) {
+    if (!d.notes || !d.notes.length) return '';
+    return `<div class="notes">${d.notes.map((n) => `<p class="note">${icon('info')}<span>${esc(n)}</span></p>`).join('')}</div>`;
+  }
+
+  function billingHtml(b) {
+    if (!b) return '';
+    const names = { both: '进+出', out: '出站', max: '取大', all: '三种口径' };
+    let body = '';
+    if (b.mode === 'all') {
+      body = `<table class="billing__table">
+        <thead><tr><th scope="col">口径</th><th scope="col">${esc(b.span)} 本周期</th><th scope="col">近 24 小时</th><th scope="col">近 7 天</th></tr></thead>
+        <tbody>${['out', 'both', 'max'].map((k) => `<tr><td>${names[k]}</td><td>${fmtBytes(b.cycle[k])}</td><td>${fmtBytes(b.day[k])}</td><td>${fmtBytes(b.week[k])}</td></tr>`).join('')}</tbody>
+      </table>
+      <p class="billing__note">核对服务商后台后，在 VPS 运行 <b>liuliang --billing</b> 设置计费方式。${b.since_note ? ' · ' + esc(b.since_note) : ''}</p>`;
+    } else {
+      const m = b.mode;
+      body = `<div class="billing__grid">
+          <div class="billing__cell"><div class="billing__label">本周期 ${esc(b.span)}</div><div class="billing__val">${fmtBytes(b.cycle[m])}</div></div>
+          <div class="billing__cell"><div class="billing__label">近 24 小时</div><div class="billing__val">${fmtBytes(b.day[m])}</div></div>
+          <div class="billing__cell"><div class="billing__label">近 7 天</div><div class="billing__val">${fmtBytes(b.week[m])}</div></div>
+        </div>
+        ${b.since_note ? `<p class="billing__note">${esc(b.since_note)}</p>` : ''}`;
+    }
+    return `<section class="panel billing" aria-labelledby="billing-title">
+      <div class="billing__head">
+        <h2 class="billing__title" id="billing-title">整机网卡 · 对账 <span class="modechip">计费口径：${names[b.mode] || names.both}</span></h2>
+        <span class="billing__span">${esc(b.span)} · 每月 ${esc(String((state.data && state.data.config && state.data.config.reset_day) || 1))} 号重置</span>
+      </div>
+      ${body}
+    </section>`;
+  }
+
+  function extraHtml(d) {
+    return notesHtml(d) + billingHtml(d.billing);
+  }
+
+  function bodyHtml(d, rows) {
+    if (!rows.length) {
+      const hasFilter = state.q.trim() || state.kind !== 'all';
+      const actions = hasFilter
+        ? `${state.q.trim() ? `<button class="btn btn--primary" type="button" data-action="clear-search" data-fid="clear-search-btn">${icon('x')}清除搜索</button>` : ''}<button class="btn btn--plain" type="button" data-action="reset-filters" data-fid="reset-filters">${icon('refresh')}重置筛选</button>`
+        : '';
+      const text = state.q.trim()
+        ? `没有找到匹配「${esc(state.q.trim())}」的 IP。试试 IP 的一段、城市名或端口号。`
+        : '当前类型筛选下没有记录，换一个类型或查看全部。';
+      return `<div class="panel">${statePanelHtml({ inline: true, icon: 'search', title: '没有匹配的结果', text: text, actions: actions })}</div>`;
+    }
+    return `<div class="panel table-panel">${tableHtml(rows, d)}</div>
+      <div class="cards">${cardsHtml(rows)}</div>
+      ${hiddenbarHtml(d)}`;
+  }
+
+  function emptyTrafficHtml(d) {
+    const e = d.empty || { kind: 'no-data', message: '', port_notes: [], reasons: [], hint: '' };
+    let title = '近 7 天还没有流量记录';
+    if (e.kind === 'all-blocked') title = '有流量的 IP 都已屏蔽';
+    else if (d.scope && d.scope.web_only) title = '近 7 天还没有网站访客';
+    else if (d.config && d.config.small_kb > 0) title = '近 7 天还没有达到门槛的流量';
+    const list = [];
+    (e.port_notes || []).forEach((t) => list.push('<b>端口提示</b>：' + esc(t)));
+    (e.reasons || []).forEach((t, i) => list.push(`<b>可能原因 ${i + 1}</b>：${esc(t)}`));
+    if (d.hidden && d.hidden.parts && d.hidden.parts.length) list.push('<b>' + esc(d.hidden.text) + '</b>');
+    const actions = [];
+    if (e.kind === 'all-blocked') actions.push(`<button class="btn btn--primary" type="button" data-action="switch-blocked">${icon('shield')}打开屏蔽名单</button>`);
+    if (d.hidden && d.hidden.parts && d.hidden.parts.length && state.scope !== 'all') actions.push(`<button class="btn btn--plain" type="button" data-action="scope" data-scope="all">${icon('eyeOff')}查看含隐藏项</button>`);
+    actions.push(`<button class="btn btn--plain" type="button" data-action="refresh">${icon('refresh')}重新检查</button>`);
+    let html = `<div class="panel statewrap">${statePanelHtml({
+      icon: 'inbox', title: title, text: esc(e.message || ''), list: list,
+      cmd: e.kind === 'all-blocked' ? '' : 'liuliang --doctor', actions: actions.join('')
+    })}</div>`;
+    if (e.hint) html += `<div class="notes"><p class="note">${icon('alert')}<span>${esc(e.hint)}</span></p></div>`;
+    html += notesHtml(d) + billingHtml(d.billing);
+    return html;
+  }
+
+  function dbProblemHtml(d) {
+    const unreadable = d.state === 'unreadable';
+    return `<header class="masthead">${eyebrowHtml(d)}<div class="masthead__row"><h1 class="masthead__title" id="page-title">流量总览</h1></div></header>
+      <div class="panel statewrap">${statePanelHtml({
+        tone: unreadable ? 'danger' : 'accent', icon: unreadable ? 'alert' : 'inbox',
+        title: unreadable ? '无法读取流量数据' : '还没有流量数据库',
+        text: esc(d.message || ''),
+        list: unreadable
+          ? ['liuliang 需要 root 权限才能读 /var/lib/liuliang/history-v1.db。', '请用 root 重新运行 liuliang --serve。']
+          : ['确认已经在 VPS 上运行一键安装脚本，并且后台服务在运行。', '有新访问后约 1~2 分钟，这里就会出现记录。'],
+        cmd: 'liuliang --doctor',
+        actions: `<button class="btn btn--primary" type="button" data-action="refresh">${icon('refresh')}重新检查</button>`
+      })}</div>`;
+  }
+
+  function trafficHtml(d) {
+    const head = `<header class="masthead">${eyebrowHtml(d)}<div class="masthead__row"><h1 class="masthead__title" id="page-title">流量总览</h1></div>`;
+    if (d.state === 'no-db' || d.state === 'unreadable') return dbProblemHtml(d);
+    if (d.state === 'empty') {
+      return head + `</header><div id="traffic-body">${emptyTrafficHtml(d)}</div>`;
+    }
+    const rows = visibleRows(d);
+    return `${head}${kpisHtml(d)}</header>
+      <div class="controls controls--sticky" id="controls">${controlsHtml(d)}</div>
+      <div id="traffic-body">${bodyHtml(d, rows)}</div>
+      <div id="traffic-extra">${extraHtml(d)}</div>`;
+  }
+
+  function renderTraffic() {
+    const el = $('#view-traffic');
+    if (!el) return;
+    const d = state.data;
+    if (!d) {
+      el.innerHTML = state.error ? errorView() : skeletonView();
+      if (state.error && $('#page-title')) { /* title present */ }
+      return;
+    }
+    el.innerHTML = trafficHtml(d);
+    setVars(el);
+    applyBars(el);
+    updateRelativeTimes(el);
+  }
+
+  function renderTrafficBody() {
+    const d = state.data;
+    const host = $('#traffic-body');
+    if (!d || d.state !== 'ok' || !host) return;
+    const rows = visibleRows(d);
+    const extra = $('#traffic-extra');
+    preserveFocus(() => {
+      host.innerHTML = bodyHtml(d, rows);
+      if (extra) extra.innerHTML = extraHtml(d);
+    });
+    applyBars(host);
+    if (extra) applyBars(extra);
+    const sel = $('#sort-select');
+    if (sel) sel.value = state.sort;
+    updateChipCounts();
+    syncExpanded();
+  }
+
+  function updateChipCounts() {
+    const d = state.data;
+    if (!d || d.state !== 'ok') return;
+    const base = searchFilter(d.rows);
+    const counts = { all: base.length, node: base.filter((r) => r.has_node).length, site: base.filter((r) => r.has_site).length };
+    $$('.chip[data-kind]').forEach((btn) => {
+      const n = btn.querySelector('.chip__n');
+      if (n) n.textContent = String(counts[btn.dataset.kind] || 0);
+      btn.setAttribute('aria-pressed', state.kind === btn.dataset.kind ? 'true' : 'false');
+    });
+  }
+  function syncExpanded() {
+    if (state.menu) {
+      $$('[data-action="menu"][data-ip="' + (window.CSS && CSS.escape ? CSS.escape(state.menu.ip) : state.menu.ip) + '"]').forEach((btn) => btn.setAttribute('aria-expanded', 'true'));
+    }
+  }
+
+  /* ==========================================================================
+     屏蔽名单视图
+     ========================================================================== */
+  function blockedHtml() {
+    const d = blockedData();
+    const list = (d && d.blocked_list) || [];
+    const blockedCount = list.length;
+    const items = list.map((b) => {
+      const meta = [];
+      if (b.network) meta.push('<span class="badge">网段</span>');
+      if (b.place) meta.push(`<span>${esc(b.place)}</span>`);
+      if (!b.place && !b.network) meta.push('<span>暂无归属地记录</span>');
+      return `<div class="blockitem">
+        <div class="blockitem__main"><span class="blockitem__target">${esc(b.target)}</span><span class="blockitem__meta">${meta.join('')}</span></div>
+        <div class="blockitem__actions"><button class="btn btn--plain btn--small" type="button" data-action="unblock" data-target="${esc(b.target)}" data-fid="unblock-${esc(b.target)}">${icon('shieldOff')}解除屏蔽</button></div>
+      </div>`;
+    }).join('');
+    const errHtml = state.formError
+      ? `<p class="field__error" id="block-error" role="alert">${icon('alert')}<span>${esc(state.formError)}</span></p>`
+      : '';
+    return `<header class="masthead">
+        <div class="eyebrow"><span>访问控制</span><span class="eyebrow__dot"></span><span>只在表格里隐藏，不影响实际连接</span></div>
+        <div class="masthead__row"><h1 class="masthead__title" id="blocked-title">屏蔽名单</h1></div>
+        <p class="masthead__note">屏蔽等同于终端命令 <span class="mono">liuliang --block IP</span>：名单里的 IP 不会出现在「正常流量」里，实际连接照常，随时可以解除。</p>
+      </header>
+      <form class="panel form" id="block-form" novalidate>
+        <label class="field__label" for="block-input">添加屏蔽</label>
+        <div class="field__row">
+          <input class="field__input" id="block-input" name="target" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="IP 或网段，如 1.2.3.4 或 1.2.3.0/24" value="${esc(state.formValue)}" aria-describedby="block-hint${state.formError ? ' block-error' : ''}" aria-invalid="${state.formError ? 'true' : 'false'}" data-fid="block-input">
+          <button class="btn btn--plain" type="submit" data-fid="block-submit">${icon('shield')}屏蔽</button>
+        </div>
+        <p class="field__hint" id="block-hint">支持单个 IP 或 CIDR 网段；支持内网地址（如 NAT 网关）。回环、组播等地址会被拒绝。</p>
+        ${errHtml}
+      </form>
+      <section class="panel blocklist" aria-labelledby="blocklist-title">
+        <div class="blocklist__head">
+          <h2 class="blocklist__title" id="blocklist-title">已屏蔽 ${blockedCount} 个</h2>
+          <span class="blocklist__sub">在「流量总览」选「含隐藏项」仍可看到它们</span>
+        </div>
+        ${items || statePanelHtml({ inline: true, icon: 'shield', title: '没有屏蔽任何 IP', text: '在「流量总览」的行菜单或 IP 明细里可以屏蔽，也可以在上方输入 IP 或网段。' })}
+      </section>`;
+  }
+
+  function renderBlocked() {
+    const el = $('#view-blocked');
+    if (!el) return;
+    const d = blockedData();
+    if (!d) {
+      el.innerHTML = `<header class="masthead"><div class="sk sk--w25"></div><div class="sk sk--title"></div><p class="sr-only" role="status">正在加载屏蔽名单…</p></header><div class="panel"><div class="state"><div class="sk sk--w55"></div></div></div>`;
+      return;
+    }
+    el.innerHTML = blockedHtml();
+  }
+
+  /* ==========================================================================
+     总入口渲染
+     ========================================================================== */
+  function syncTitle() {
+    let title = '流量台 · liuliang';
+    if (state.sheet) {
+      const info = state.sheet.data && state.sheet.data.info;
+      title = (info && info.display ? info.display : state.sheet.ip) + ' 访问明细 · 流量台';
+    } else if (state.view === 'blocked') {
+      title = '屏蔽名单 · 流量台';
+    } else {
+      title = '流量总览 · 流量台';
+    }
+    document.title = title;
+  }
+
+  function render() {
+    const vt = $('#view-traffic');
+    const vb = $('#view-blocked');
+    if (!vt || !vb) return;
+    vt.hidden = state.view !== 'traffic';
+    vb.hidden = state.view !== 'blocked';
+    if (state.view === 'traffic') renderTraffic();
+    else { ensureBlockedData(); renderBlocked(); }
+    syncChrome();
+    renderFoot();
+    renderPopover();
+    renderMenu();
+    syncTitle();
+  }
+
+  /* ==========================================================================
+     浮层：IP 明细抽屉
+     ========================================================================== */
+  function sheetHtml(s, inert) {
+    const ip = s.ip;
+    const data = s.data;
+    const info = data && data.info;
+    const title = (info && info.display) || ip;
+    let body = '';
+    let foot = '';
+    if (s.loading && !data) {
+      body = `<div class="ident"><div class="sk sk--w55"></div><div class="sk sk--w40"></div></div>
+        <div class="tri"><div class="tri__cell"><div class="sk sk--w55"></div><div class="sk sk--w70"></div></div><div class="tri__cell"><div class="sk sk--w55"></div><div class="sk sk--w70"></div></div><div class="tri__cell"><div class="sk sk--w55"></div><div class="sk sk--w70"></div></div></div>
+        <div class="sect"><div class="sk sk--w40"></div><p class="sr-only" role="status">正在加载访问明细…</p></div>
+        ${[0, 1, 2, 3].map(() => `<div class="appitem"><div class="sk sk--w55"></div><div class="sk sk--w85"></div><div class="sk sk--w40"></div></div>`).join('')}`;
+    } else if (s.error) {
+      body = statePanelHtml({
+        inline: true, tone: 'danger', icon: 'alert', title: '读取访问明细失败', text: esc(s.error),
+        actions: `<button class="btn btn--primary" type="button" data-action="sheet-retry">${icon('refresh')}重试</button>`
+      });
+    } else if (data) {
+      const inf = data.info || {};
+      const meta = [];
+      if (inf.city) meta.push(`<span>${icon('pin')}${esc(inf.city)}</span>`);
+      if (inf.isp) meta.push(`<span>${icon('globe')}${esc(inf.isp)}</span>`);
+      if (inf.ports && inf.ports.length) meta.push(`<span>${icon('activity')}端口 ${esc(inf.ports.join(', '))}</span>`);
+      else meta.push(`<span>${icon('activity')}端口未记录</span>`);
+      const tot = inf.totals || {};
+      const weekHeavy = (tot.week || 0) >= 1024 * 1024 * 1024;
+      body = `<div class="ident">
+          <div class="ident__top">
+            <div class="ident__ip">${esc(inf.display || ip)}</div>
+            <button class="btn btn--plain btn--small" type="button" data-action="copy" data-copy="${esc(inf.display || ip)}" data-fid="sheet-copy">${icon('copy')}复制</button>
+          </div>
+          ${inf.blocked ? `<div class="badges"><span class="badge badge--blocked">${icon('shield')}已屏蔽 · 正常流量里不显示</span></div>` : ''}
+          <div class="ident__meta">${meta.join('')}</div>
+        </div>
+        <div class="tri">
+          <div class="tri__cell"><div class="tri__label">近 7 天</div><div class="tri__val${weekHeavy ? ' tri__val--heavy' : ''}">${fmtBytes(tot.week)}</div></div>
+          <div class="tri__cell"><div class="tri__label">近 24 小时</div><div class="tri__val">${fmtBytes(tot.day)}</div></div>
+          <div class="tri__cell"><div class="tri__label">最近使用</div><div class="tri__val tri__val--text${(tot.age != null && tot.age <= 3600) ? ' tri__val--active' : ''}">${tot.age != null ? `<span class="js-ago" data-age="${Math.round(tot.age)}" data-at="${state.sheetAt || Date.now()}">${ago(tot.age)}</span>` : '—'}</div></div>
+        </div>`;
+      if (data.state === 'ok') {
+        const groups = data.groups || [];
+        body += `<section class="sect" aria-labelledby="apps-title">
+          <div class="sect__head"><h3 class="sect__title" id="apps-title">访问的应用 / 网站</h3><span class="sect__meta">${data.total_items} 个 · 访问 ${fmtInt((data.summary || {}).hits || 0)} 次</span></div>
+          <ul class="apps">${groups.map((g) => {
+            const hosts = g.hosts || [];
+            const hostDetails = hosts.length > 1
+              ? `<details class="hosts"><summary>${esc(g.hosts_text)}${icon('chevronRight')}</summary><ul class="hosts__list">${hosts.map((h) => `<li class="hostrow"><span>${esc(h.host)}</span><span>${fmtBytes(h.bytes)} · ${fmtInt(h.hits)} 次</span></li>`).join('')}</ul></details>`
+              : `<div class="appitem__meta"><span class="mono">${esc(hosts.length ? hosts[0].host : '')}</span></div>`;
+            return `<li class="appitem">
+              <div class="appitem__top"><span class="appitem__name">${esc(g.name)}</span><span class="appitem__bytes${g.big ? ' appitem__bytes--big' : ''}">${g.bytes > 0 ? fmtBytes(g.bytes) : '< 1 KB'}</span></div>
+              <div class="appitem__bar" aria-hidden="true"><i data-w="${clamp(g.share, 0, 100)}"${g.big ? ' class="is-heavy"' : ''}></i></div>
+              <div class="appitem__meta"><span>${g.share}%</span><span class="sep"></span><span>${fmtInt(g.hits)} 次</span><span class="sep"></span><span>最近 ${esc(g.last_text)}</span></div>
+              ${hostDetails}
+            </li>`;
+          }).join('')}</ul>
+          ${data.rest ? `<div class="sect__more"><button class="btn btn--plain btn--small" type="button" data-action="sheet-all" data-fid="sheet-all">显示其余 ${data.rest.count} 个（共 ${data.total_items} 个）</button></div>` : ''}
+          <div class="sect__summary"><span>合计 <b>${data.total_items}</b> 个应用/网站</span><span>访问 <b>${fmtInt((data.summary || {}).hits || 0)}</b> 次</span><span>总流量 <b>${fmtBytes((data.summary || {}).bytes || 0)}</b></span></div>
+        </section>`;
+      } else {
+        const stMap = {
+          disabled: { icon: 'eyeOff', title: '访问记录已关闭' },
+          pending: { icon: 'clock', title: '访问记录还没准备好' },
+          'no-sources': { icon: 'alert', title: '读不到代理的访问记录' },
+          none: { icon: 'inbox', title: '近 7 天没有访问应用/网站记录' }
+        };
+        const sm = stMap[data.state] || { icon: 'inbox', title: '暂无访问记录' };
+        const list = (data.notes || []).map((n) => '<b>原因</b>：' + esc(n));
+        body += `<section class="sect" aria-labelledby="apps-title">
+          <div class="sect__head"><h3 class="sect__title" id="apps-title">访问的应用 / 网站</h3></div>
+          ${statePanelHtml({
+            inline: true, icon: data.state === 'no-sources' ? 'alert' : sm.icon, tone: data.state === 'no-sources' ? 'accent' : '',
+            title: sm.title, text: esc(data.message || ''), list: list,
+            cmd: data.can_fix ? 'liuliang --enable-log' : '',
+            actions: data.can_fix ? '' : ''
+          })}
+        </section>`;
+      }
+      const btnBlock = inf.can_block
+        ? (inf.blocked
+          ? `<button class="btn btn--plain" type="button" data-action="unblock" data-target="${esc(inf.display || ip)}" data-from="sheet" data-fid="sheet-block">${icon('shieldOff')}解除屏蔽</button>`
+          : `<button class="btn btn--danger-quiet" type="button" data-action="block" data-target="${esc(inf.display || ip)}" data-from="sheet" data-fid="sheet-block">${icon('shield')}屏蔽此 IP</button>`)
+        : `<span class="field__hint">hy2 节点按端口汇总，不能单独屏蔽</span>`;
+      foot = `${btnBlock}<span class="sheet__foot-spacer"></span><button class="btn btn--primary" type="button" data-action="copy" data-copy="${esc(inf.display || ip)}">${icon('copy')}复制 IP</button>`;
+    }
+    return `<div class="overlay" data-overlay="sheet">
+      <div class="scrim" data-action="close-sheet"></div>
+      <aside class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" tabindex="-1" data-autofocus${inert ? ' inert' : ''}>
+        <header class="sheet__bar glass">
+          <span class="grabber" aria-hidden="true"></span>
+          <div class="sheet__titlewrap"><div class="sheet__eyebrow">IP 访问明细</div><h2 class="sheet__title" id="sheet-title">${esc(title)}</h2></div>
+          <button class="iconbtn iconbtn--plain" type="button" data-action="close-sheet" data-fid="sheet-close" aria-label="关闭明细">${icon('x')}</button>
+        </header>
+        <div class="sheet__body">${body}</div>
+        ${foot ? `<footer class="sheet__foot">${foot}</footer>` : ''}
+      </aside>
+    </div>`;
+  }
+
+  /* ---------------- 确认弹窗 ---------------- */
+  function dialogText(dg) {
+    if (dg.network) {
+      const size = cidrSize(dg.target);
+      return `屏蔽后，<code>${esc(dg.target)}</code> 整个网段的 IP 都不会出现在「正常流量」表格里${size ? '（' + esc(size) + '）' : ''}。实际连接不受影响，随时可以在屏蔽名单里解除。`;
+    }
+    return `屏蔽后，<code>${esc(dg.target)}</code> 不会出现在「正常流量」表格里；实际连接不受影响，可以随时在屏蔽名单里解除。`;
+  }
+  function dialogHtml(dg) {
+    return `<div class="overlay overlay--center" data-overlay="dialog">
+      <div class="scrim" data-action="cancel-dialog"></div>
+      <div class="dialog glass glass--strong glass-edge" role="alertdialog" aria-modal="true" aria-labelledby="dlg-title" aria-describedby="dlg-desc">
+        <div class="dialog__icon">${icon('shield')}</div>
+        <h2 class="dialog__title" id="dlg-title">屏蔽 ${esc(dg.target)}？</h2>
+        <p class="dialog__text" id="dlg-desc">${dialogText(dg)}</p>
+        ${dg.error ? `<p class="field__error" role="alert">${icon('alert')}<span>${esc(dg.error)}</span></p>` : ''}
+        <div class="dialog__actions">
+          <button class="btn btn--plain" type="button" data-action="cancel-dialog" data-fid="dlg-cancel" data-autofocus${dg.busy ? ' disabled' : ''}>取消</button>
+          <button class="btn btn--danger${dg.busy ? ' is-busy' : ''}" type="button" data-action="confirm-block" data-fid="dlg-confirm"${dg.busy ? ' disabled' : ''}>${dg.busy ? '屏蔽中…' : '屏蔽'}</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderOverlay() {
+    const root = $('#overlay-root');
+    if (!root) return;
+    const s = state.sheet, dg = state.dialog;
+    if (!s && !dg) {
+      root.innerHTML = '';
+      updateInert();
+      syncTitle();
+      return;
+    }
+    const activeId = document.activeElement && document.activeElement.getAttribute ? document.activeElement.getAttribute('data-fid') : null;
+    let html = '';
+    if (s) html += sheetHtml(s, !!dg);
+    if (dg) html += dialogHtml(dg);
+    root.innerHTML = html;
+    applyBars(root);
+    updateRelativeTimes(root);
+    updateInert();
+    syncTitle();
+    const scopeEl = dg ? root.querySelector('[data-overlay="dialog"]') : root.querySelector('[data-overlay="sheet"]');
+    const focusTarget = scopeEl ? scopeEl.querySelector('[data-autofocus]') : null;
+    const current = document.activeElement;
+    const keep = activeId && scopeEl ? scopeEl.querySelector('[data-fid="' + (window.CSS && CSS.escape ? CSS.escape(activeId) : activeId) + '"]') : null;
+    if (keep && !keep.disabled) { try { keep.focus({ preventScroll: true }); } catch (e) { keep.focus(); } }
+    else if (focusTarget && (!current || !root.contains(current) || !scopeEl.contains(current))) {
+      if (!focusTarget.disabled) { try { focusTarget.focus({ preventScroll: true }); } catch (e) { try { focusTarget.focus(); } catch (e2) { /* noop */ } } }
+    }
+  }
+
+  function updateInert() {
+    const modal = !!(state.sheet || state.dialog);
+    const app = $('#app');
+    const foot = $('#foot');
+    if (app) app.inert = modal;
+    if (foot) foot.inert = modal;
+    const sheet = document.querySelector('.sheet');
+    if (sheet) sheet.inert = !!state.dialog;
+    document.body.style.overflow = modal ? 'hidden' : '';
+    ['#view-traffic', '#view-blocked'].forEach((sel) => {
+      const n = $(sel);
+      if (n) { if (modal) n.setAttribute('aria-hidden', 'true'); else n.removeAttribute('aria-hidden'); }
+    });
+  }
+
+  function openSheet(ip, opts) {
+    const o = opts || {};
+    if (state.sheet && state.sheet.ip === ip) return;
+    closeMenu(false);
+    closeAbout(false);
+    state.lastFocus = document.activeElement;
+    state.sheet = { ip: ip, data: null, error: null, loading: true, all: false, pushed: !!o.push };
+    state.sheetAt = Date.now();
+    if (o.push) pushUrl();
+    renderOverlay();
+    loadSheet(ip, false);
+  }
+  function closeSheet() {
+    if (!state.sheet) return;
+    const pushed = state.sheet.pushed;
+    state.sheet = null;
+    renderOverlay();
+    if (pushed) history.back();
+    else pushUrl({ replace: true });
+    restoreFocus();
+  }
+  function restoreFocus() {
+    const lf = state.lastFocus;
+    state.lastFocus = null;
+    if (lf && document.contains(lf) && !lf.closest('[inert]')) {
+      try { lf.focus({ preventScroll: true }); return; } catch (e) { /* noop */ }
+    }
+    const cands = $$('#traffic-body .idbtn').filter((el) => el.offsetParent !== null);
+    if (cands.length) { try { cands[0].focus({ preventScroll: true }); } catch (e) { /* noop */ } }
+  }
+
+  /* ---------------- 屏蔽 / 解封 ---------------- */
+  function askBlock(target, from) {
+    if (!target) return;
+    closeMenu(false);
+    if (from !== 'menu') state.lastFocus = document.activeElement;
+    state.dialog = { target: target, network: target.indexOf('/') >= 0, busy: false, error: '', from: from || '' };
+    renderOverlay();
+  }
+  function closeDialog() {
+    if (!state.dialog) return;
+    state.dialog = null;
+    if (state.sheet) { renderOverlay(); return; }
+    renderOverlay();
+    restoreFocus();
+  }
+  async function confirmBlock() {
+    const dg = state.dialog;
+    if (!dg || dg.busy) return;
+    dg.busy = true;
+    dg.error = '';
+    renderOverlay();
+    try {
+      await postBlock(dg.target, false);
+      state.dialog = null;
+      if (dg.from === 'form') { state.formValue = ''; state.formError = ''; }
+      if (state.sheet) renderOverlay(); else { renderOverlay(); restoreFocus(); }
+      toast('已屏蔽 ' + dg.target, { action: { label: '撤销', fn: () => doUnblock(dg.target, true) } });
+      invalidateAndRefresh();
+    } catch (e) {
+      if (state.dialog) { state.dialog.busy = false; state.dialog.error = e.message || '操作失败'; renderOverlay(); }
+      else toast('屏蔽失败：' + (e.message || '操作失败'), { type: 'danger' });
+    }
+  }
+  async function doUnblock(target, isUndo) {
+    try {
+      await postBlock(target, true);
+      toast((isUndo ? '已撤销屏蔽 ' : '已解除屏蔽 ') + target);
+      invalidateAndRefresh();
+    } catch (e) {
+      toast('解除失败：' + (e.message || '操作失败'), { type: 'danger' });
+    }
+  }
+  function submitBlockForm() {
+    const input = $('#block-input');
+    const raw = (input ? input.value : state.formValue || '').trim();
+    state.formValue = raw;
+    if (!raw) {
+      state.formError = '请输入要屏蔽的 IP 或网段，如 1.2.3.4 或 1.2.3.0/24';
+      renderBlockedPreserve();
+      const el = $('#block-input');
+      if (el) el.focus();
+      return;
+    }
+    state.formError = '';
+    askBlock(raw, 'form');
+  }
+  function renderBlockedPreserve() {
+    preserveFocus(() => { if (state.view === 'blocked') renderBlocked(); });
+  }
+
+  /* ---------------- 行菜单 ---------------- */
+  function openMenu(ip, btn) {
+    if (state.menu && state.menu.ip === ip) { closeMenu(true); return; }
+    closeAbout(false);
+    state.lastFocus = btn || document.activeElement;
+    state.menu = { ip: ip, at: (window.performance && performance.now ? performance.now() : Date.now()) };
+    renderMenu();
+    const menu = $('#menu');
+    if (!menu) return;
+    const r = btn.getBoundingClientRect();
+    const mr = menu.getBoundingClientRect();
+    let left = clamp(r.right - mr.width, 10, window.innerWidth - mr.width - 10);
+    let top = r.bottom + 6;
+    if (top + mr.height > window.innerHeight - 10) top = Math.max(10, r.top - mr.height - 6);
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+    $$('[data-action="menu"][data-ip="' + (window.CSS && CSS.escape ? CSS.escape(ip) : ip) + '"]').forEach((b) => b.setAttribute('aria-expanded', 'true'));
+    const first = menu.querySelector('.menu__item:not([disabled])');
+    if (first) { try { first.focus({ preventScroll: true }); } catch (e) { first.focus(); } }
+  }
+  function closeMenu(restoreFocusFlag) {
+    if (!state.menu) return;
+    const ip = state.menu.ip;
+    state.menu = null;
+    renderMenu();
+    const btns = $$('[data-action="menu"][data-ip="' + (window.CSS && CSS.escape ? CSS.escape(ip) : ip) + '"]');
+    btns.forEach((b) => b.setAttribute('aria-expanded', 'false'));
+    const visible = btns.find((b) => b.offsetParent !== null) || btns[0];
+    if (restoreFocusFlag) {
+      if (visible) visible.focus();
+      else restoreFocus();
+    }
+  }
+  function menuHtml() {
+    if (!state.menu) return '';
+    const d = state.data;
+    const r = d && d.rows ? d.rows.find((x) => x.full_ip === state.menu.ip) : null;
+    if (!r) return '';
+    const target = r.full_ip;
+    const blockItem = r.can_block
+      ? (r.blocked
+        ? `<button class="menu__item" type="button" role="menuitem" data-action="unblock" data-target="${esc(target)}" data-from="menu">${icon('shieldOff')}解除屏蔽</button>`
+        : `<button class="menu__item menu__item--danger" type="button" role="menuitem" data-action="block" data-target="${esc(target)}" data-from="menu">${icon('shield')}屏蔽此 IP</button>`)
+      : `<button class="menu__item" type="button" role="menuitem" disabled>${icon('shield')}屏蔽此 IP</button><div class="menu__note">hy2 节点按端口汇总，不能单独屏蔽</div>`;
+    return `<div class="menu glass glass--strong glass-edge" id="menu" role="menu" aria-label="${esc(target)} 的操作">
+      <button class="menu__item" type="button" role="menuitem" data-action="open" data-ip="${esc(target)}" data-from="menu">${icon('activity')}查看访问明细</button>
+      <button class="menu__item" type="button" role="menuitem" data-action="copy" data-copy="${esc(target)}">${icon('copy')}复制 IP</button>
+      <div class="menu__sep" role="separator"></div>
+      ${blockItem}
+    </div>`;
+  }
+  function renderMenu() {
+    const root = $('#popover-root');
+    if (!root) return;
+    const existing = $('#menu');
+    if (!state.menu) { if (existing) existing.remove(); return; }
+    const html = menuHtml();
+    if (!html) { if (existing) existing.remove(); return; }
+    if (existing) existing.outerHTML = html;
+    else root.insertAdjacentHTML('beforeend', html);
+  }
+
+  /* ---------------- 说明气泡 ---------------- */
+  function renderPopover() {
+    const root = $('#popover-root');
+    if (!root) return;
+    const existing = $('#about-pop');
+    if (!state.about) { if (existing) existing.remove(); return; }
+    const d = blockedData() || state.data;
+    const cfg = d && d.config;
+    const ver = d && d.version ? d.version : '';
+    const ports = d && d.scope ? d.scope.ports.join(', ') : '';
+    const webPorts = d && d.scope ? d.scope.web_ports.join(', ') : '';
+    const modeNames = { both: '进+出（双向）', out: '只算出站', max: '进和出取大', all: '三种口径都显示' };
+    const cmds = [
+      ['liuliang', '默认流量表格（终端）'],
+      ['liuliang --wide', '宽表：运营商、具体时间'],
+      ['liuliang --web', '只看网站访客'],
+      ['liuliang --all', '包含被隐藏的记录'],
+      ['liuliang --ip IP', '查看某个 IP 的访问明细'],
+      ['liuliang --block IP', '屏蔽 IP / 网段（仅隐藏）'],
+      ['liuliang --unblock IP', '解除屏蔽'],
+      ['liuliang --billing', '设置服务商计费方式'],
+      ['liuliang --small on|off', '隐藏 / 显示 800KB 以下小流量'],
+      ['liuliang --doctor', '自检：排查看不到访客 IP']
+    ];
+    const html = `<div class="popover glass glass--strong glass-edge" id="about-pop" role="dialog" aria-labelledby="about-title" tabindex="-1">
+      <div class="popover__head">
+        <div><h2 class="popover__title" id="about-title">关于流量台</h2><div class="popover__sub">liuliang${ver ? ' v' + esc(ver) : ''} · 只监听本机 127.0.0.1</div></div>
+        <button class="iconbtn iconbtn--plain" type="button" data-action="close-about" data-fid="about-close" aria-label="关闭说明">${icon('x')}</button>
+      </div>
+      <div class="about">
+        <div>
+          <div class="about__h">数据说明</div>
+          <ul class="about__list">
+            <li>和终端表格读同一份流量记录：后台每 60 秒采样一次，记录保留 8 天。</li>
+            <li>只统计字节数、端口、域名和归属地，不保存上网内容；时间按北京时间（UTC+8）。</li>
+            <li>屏蔽只在表格里隐藏，不拦截连接；实际连接不受影响。</li>
+          </ul>
+        </div>
+        ${cfg ? `<div>
+          <div class="about__h">当前配置</div>
+          <div class="cfg">
+            <div class="cfg__row"><span class="cfg__k">统计端口</span><span class="cfg__v mono">${esc(ports || '—')}</span></div>
+            <div class="cfg__row"><span class="cfg__k">网站端口</span><span class="cfg__v mono">${esc(webPorts || '—')}</span></div>
+            <div class="cfg__row"><span class="cfg__k">计费口径</span><span class="cfg__v">${esc(modeNames[cfg.billing] || esc(cfg.billing || '进+出'))}</span></div>
+            <div class="cfg__row"><span class="cfg__k">每月重置日</span><span class="cfg__v">${esc(String(cfg.reset_day))} 号</span></div>
+            <div class="cfg__row"><span class="cfg__k">小流量门槛</span><span class="cfg__v">${cfg.small_kb > 0 ? '低于 ' + esc(String(cfg.small_kb)) + ' KB 隐藏' : '不隐藏'}</span></div>
+            <div class="cfg__row"><span class="cfg__k">屏蔽名单</span><span class="cfg__v">${esc(String((cfg.blocked || []).length))} 个</span></div>
+          </div>
+        </div>` : ''}
+        <div>
+          <div class="about__h">终端命令速查</div>
+          <div class="cmds">${cmds.map((c) => `<div class="cmds__row"><code class="cmds__code">${esc(c[0])}</code><span class="cmds__desc">${esc(c[1])}</span></div>`).join('')}</div>
+        </div>
+        <div>
+          <div class="about__h">在远程 VPS 上使用</div>
+          <p class="about__p">面板只监听本机，不对外网开放。在 VPS 上运行 <b>liuliang --serve</b> 后，在自己电脑的终端里建一条 SSH 隧道：</p>
+          <div class="about__tunnel">ssh -L 8787:127.0.0.1:8787 root@你的服务器IP</div>
+          <p class="about__p">然后在自己电脑浏览器打开 http://127.0.0.1:8787 即可。</p>
+        </div>
+      </div>
+    </div>`;
+    if (existing) existing.outerHTML = html; else root.insertAdjacentHTML('beforeend', html);
+    const pop = $('#about-pop');
+    const btn = $('#btn-about');
+    if (pop && btn) {
+      if (window.matchMedia('(min-width: 900px)').matches) {
+        const r = btn.getBoundingClientRect();
+        const pr = pop.getBoundingClientRect();
+        let left = clamp(r.right - pr.width, 12, window.innerWidth - pr.width - 12);
+        let top = r.bottom + 10;
+        if (top + pr.height > window.innerHeight - 12) top = Math.max(12, r.top - pr.height - 10);
+        pop.style.left = left + 'px';
+        pop.style.top = top + 'px';
+      }
+    }
+    if (btn) btn.setAttribute('aria-expanded', state.about ? 'true' : 'false');
+  }
+  function toggleAbout() {
+    state.about = !state.about;
+    if (state.about) { closeMenu(false); renderPopover(); const pop = $('#about-pop'); if (pop) pop.focus({ preventScroll: true }); }
+    else { renderPopover(); const btn = $('#btn-about'); if (btn) btn.focus(); }
+  }
+  function closeAbout(restore) {
+    if (!state.about) return;
+    state.about = false;
+    renderPopover();
+    if (restore) { const btn = $('#btn-about'); if (btn) btn.focus(); }
+  }
+
+  /* ==========================================================================
+     事件
+     ========================================================================== */
+  document.addEventListener('click', (e) => {
+    const nav = e.target.closest('[data-nav]');
+    if (nav) { e.preventDefault(); navigate(nav.dataset.nav); return; }
+    const actEl = e.target.closest('[data-action]');
+    if (actEl) {
+      const action = actEl.dataset.action;
+      if (action === 'open') {
+        const fromMenu = actEl.dataset.from === 'menu';
+        const ip = actEl.dataset.ip;
+        if (fromMenu) closeMenu(false);
+        openSheet(ip, { push: true });
+        return;
+      }
+      if (action === 'copy') { const inMenu = !!actEl.closest('#menu'); copyText(actEl.dataset.copy || ''); if (inMenu) closeMenu(true); return; }
+      if (action === 'menu') { e.stopPropagation(); openMenu(actEl.dataset.ip, actEl); return; }
+      if (action === 'refresh') { manualRefresh(); return; }
+      if (action === 'retry') { state.error = null; state._overviewReq = null; state.loading = true; render(); loadOverview(state.scope); return; }
+      if (action === 'about') { toggleAbout(); return; }
+      if (action === 'close-about') { closeAbout(true); return; }
+      if (action === 'scope') { const sc = actEl.dataset.scope; if (state.view !== 'traffic') { state.scope = sc; state.view = 'traffic'; pushUrl({ replace: true }); const c = state.cache[sc]; state.data = c ? c.data : null; state.loading = !c; render(); if (!c) loadOverview(sc); } else setScope(sc); return; }
+      if (action === 'kind') { setKind(actEl.dataset.kind); return; }
+      if (action === 'sort-col') { setSort(actEl.dataset.sort); return; }
+      if (action === 'clear-search') { if (actEl.classList.contains('search__clear') || actEl.dataset.fid === 'clear-search-btn') { clearSearch(true); } else clearSearch(false); return; }
+      if (action === 'reset-filters') { resetFilters(); return; }
+      if (action === 'close-sheet') { closeSheet(); return; }
+      if (action === 'sheet-retry') { if (state.sheet) loadSheet(state.sheet.ip, state.sheet.all); return; }
+      if (action === 'sheet-all') { if (state.sheet) loadSheet(state.sheet.ip, true); return; }
+      if (action === 'block') { askBlock(actEl.dataset.target, actEl.dataset.from); return; }
+      if (action === 'unblock') {
+        const from = actEl.dataset.from;
+        if (from === 'menu') closeMenu(false);
+        doUnblock(actEl.dataset.target, false);
+        return;
+      }
+      if (action === 'cancel-dialog') { if (state.dialog && !state.dialog.busy) closeDialog(); return; }
+      if (action === 'confirm-block') { confirmBlock(); return; }
+      if (action === 'switch-blocked') { navigate('blocked'); return; }
+      if (action === 'toast-act') {
+        const id = parseInt(actEl.dataset.id, 10);
+        const t = state.toasts.find((x) => x.id === id);
+        if (t && t.action) { const fn = t.action.fn; dismissToast(id); fn(); }
+        return;
+      }
+      return;
+    }
+    // 行点击（鼠标友好；键盘走行内按钮）
+    const row = e.target.closest('tr.row');
+    if (row && !e.target.closest('button, a, input, select, summary, details')) { openSheet(row.dataset.ip, { push: true }); return; }
+    const card = e.target.closest('.card');
+    if (card && !e.target.closest('button, a, input, select')) { openSheet(card.dataset.ip, { push: true }); return; }
+    // 点外关闭浮层
+    if (state.menu && !e.target.closest('#menu')) closeMenu(false);
+    if (state.about && !e.target.closest('#about-pop') && !e.target.closest('#btn-about')) closeAbout(false);
+  });
+
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t && t.id === 'search-input') {
+      state.q = t.value;
+      const clr = document.querySelector('.search__clear');
+      if (clr) clr.hidden = !t.value;
+      updateChipCounts();
+      renderTrafficBody();
+      return;
+    }
+    if (t && t.id === 'block-input') {
+      state.formValue = t.value;
+      if (state.formError) {
+        state.formError = '';
+        t.setAttribute('aria-invalid', 'false');
+        t.setAttribute('aria-describedby', 'block-hint');
+        const er = document.querySelector('#block-error');
+        if (er) er.remove();
+      }
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t && t.id === 'sort-select') { state.sort = t.value; state.sortDir = 'desc'; renderTrafficBody(); }
+  });
+
+  document.addEventListener('submit', (e) => {
+    if (e.target && e.target.id === 'block-form') { e.preventDefault(); submitBlockForm(); }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const key = e.key;
+    const t = e.target;
+    const inField = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+    if (key === 'Escape') {
+      if (state.dialog) { if (!state.dialog.busy) { e.preventDefault(); closeDialog(); } return; }
+      if (state.sheet) { e.preventDefault(); closeSheet(); return; }
+      if (state.menu) { e.preventDefault(); closeMenu(true); return; }
+      if (state.about) { e.preventDefault(); closeAbout(true); return; }
+      if (inField && t.id === 'search-input' && t.value) { e.preventDefault(); clearSearch(true); return; }
+      return;
+    }
+    if (key === 'Tab') {
+      const dlg = document.querySelector('.dialog');
+      if (dlg) { trapTab(e, dlg); return; }
+      const sheet = document.querySelector('.sheet');
+      if (sheet) { trapTab(e, sheet); return; }
+      return;
+    }
+    if (state.menu && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) {
+      const items = $$('.menu__item:not([disabled])', $('#menu'));
+      if (!items.length) return;
+      e.preventDefault();
+      const cur = items.indexOf(document.activeElement);
+      let next = 0;
+      if (key === 'ArrowDown') next = (cur + 1) % items.length;
+      else if (key === 'ArrowUp') next = (cur - 1 + items.length) % items.length;
+      else if (key === 'End') next = items.length - 1;
+      try { items[next].focus({ preventScroll: true }); } catch (e) { items[next].focus(); }
+      return;
+    }
+    if (key === '/' && !inField && !state.sheet && !state.dialog) {
+      const input = $('#search-input');
+      if (input) { e.preventDefault(); input.focus(); input.select(); }
+    }
+  });
+
+  function trapTab(e, container) {
+    const items = $$('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', container)
+      .filter((el) => el.offsetParent !== null || el === document.activeElement);
+    if (!items.length) { e.preventDefault(); return; }
+    const first = items[0], last = items[items.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || !container.contains(active)) { e.preventDefault(); last.focus(); }
+    } else if (active === last || !container.contains(active)) {
+      e.preventDefault(); first.focus();
+    }
+  }
+
+  // 轻提示悬停 / 聚焦时暂停计时
+  document.addEventListener('mouseover', (e) => {
+    const el = e.target.closest && e.target.closest('.toast');
+    if (!el) return;
+    const t = state.toasts.find((x) => String(x.id) === el.dataset.toast);
+    if (t && t.timer) { clearTimeout(t.timer); t.timer = null; }
+  });
+  document.addEventListener('mouseout', (e) => {
+    const el = e.target.closest && e.target.closest('.toast');
+    if (!el) return;
+    if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+    const t = state.toasts.find((x) => String(x.id) === el.dataset.toast);
+    if (t && !t.timer && !t.leaving) t.timer = setTimeout(() => dismissToast(t.id), 2400);
+  });
+  document.addEventListener('focusin', (e) => {
+    const el = e.target.closest && e.target.closest('.toast');
+    if (!el) return;
+    const t = state.toasts.find((x) => String(x.id) === el.dataset.toast);
+    if (t && t.timer) { clearTimeout(t.timer); t.timer = null; }
+  });
+  document.addEventListener('focusout', (e) => {
+    // 延迟一拍再判断焦点落在哪里：鼠标按下时焦点可能先短暂落到 body 再进菜单，不能误关。
+    setTimeout(() => {
+      const a = document.activeElement;
+      if (state.menu) {
+        const menu = $('#menu');
+        const onMenuBtn = a && a.closest && a.closest('[data-action="menu"]');
+        if (menu && !onMenuBtn && !(a && menu.contains(a))) closeMenu(false);
+      }
+      if (state.about) {
+        const pop = $('#about-pop');
+        const onBtn = a && (a.id === 'btn-about' || (a.closest && a.closest('#btn-about')));
+        if (pop && !onBtn && !(a && pop.contains(a))) closeAbout(false);
+      }
+    }, 0);
+  });
+
+  window.addEventListener('popstate', () => {
+    const u = parseUrl();
+    const changed = u.view !== state.view || u.scope !== state.scope;
+    state.view = u.view;
+    if (u.scope !== state.scope) {
+      state.scope = u.scope; state.kind = 'all'; state.error = null;
+      const c = state.cache[u.scope];
+      state.data = c ? c.data : null;
+      state.dataAt = c ? c.at : 0;
+      state.loading = !c;
+      if (!c) loadOverview(u.scope);
+    }
+    if (u.ip) {
+      if (!state.sheet || state.sheet.ip !== u.ip) openSheet(u.ip, { push: false });
+    } else if (state.sheet) {
+      state.sheet = null;
+      renderOverlay();
+      restoreFocus();
+    }
+    if (changed) render();
+  });
+
+  window.addEventListener('resize', () => {
+    if (state.menu) closeMenu(false);
+    if (state.about) renderPopover();
+  });
+  window.addEventListener('scroll', () => {
+    if (!state.menu) return;
+    const nowMs = window.performance && performance.now ? performance.now() : Date.now();
+    if (nowMs - state.menu.at > 250) closeMenu(false);   // 刚打开时的程序性滚动不误关
+  }, true);
+
+  /* ---------------- 定时：相对时间 / 自动刷新 ---------------- */
+  function tick() {
+    updateRelativeTimes(document);
+    if (document.hidden || state.dialog || state.bgLoading) return;
+    const staleMs = Date.now() - (state.dataAt || 0);
+    if (state.view === 'traffic' && state.data && staleMs > 60000) {
+      loadOverview(state.scope, { silent: true, quiet: true });
+      if (state.sheet) loadSheet(state.sheet.ip, state.sheet.all, { silent: true });
+    }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+
+  /* ---------------- 启动 ---------------- */
+  function boot() {
+    // 低端设备 / 省流量偏好：自动关掉毛玻璃，走实底降级
+    try {
+      const mem = navigator.deviceMemory, cpu = navigator.hardwareConcurrency;
+      if ((typeof mem === 'number' && mem <= 2) || (typeof cpu === 'number' && cpu <= 2)) document.documentElement.setAttribute('data-fx', 'lite');
+      if (new URLSearchParams(location.search).get('fx') === 'lite') document.documentElement.setAttribute('data-fx', 'lite');
+    } catch (e) { /* noop */ }
+    buildShell();
+    const u = parseUrl();
+    state.view = u.view;
+    state.scope = u.scope;
+    render();
+    syncChrome();
+    loadOverview(state.scope);
+    if (u.ip) openSheet(u.ip, { push: false });
+    setInterval(tick, 15000);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();'''
+# ==== WEBUI ASSETS END ====
+
+
+def _web_make_server(port=WEB_DEFAULT_PORT, announce=False):
+    """组装网页控制台的本地 HTTP 服务（只监听 127.0.0.1；远程 VPS 用 SSH 端口转发访问）。"""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise ValueError('端口要是 1–65535 之间的数字')
+    if port < 1 or port > 65535:
+        raise ValueError('端口要是 1–65535 之间的数字')
+    import http.server
+    import secrets
+    import socketserver
+    import urllib.parse
+    load_config()  # 没装好或配置坏了，启动前就用大白话报错
+    csrf = secrets.token_urlsafe(24)
+    html = WEB_HTML.replace('{{CSRF}}', csrf).replace('{{VERSION}}', VERSION).encode('utf-8')
+    css = WEB_CSS.encode('utf-8')
+    js = WEB_JS.encode('utf-8')
+    csp = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+           "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        server_version = 'liuliang'
+        sys_version = ''
+
+        def version_string(self):
+            return 'liuliang/' + VERSION
+
+        def log_message(self, fmt, *args):
+            if announce:
+                sys.stderr.write('[%s] %s\n' % (self.log_date_time_string(), fmt % args))
+
+        def _host_ok(self):
+            host = (self.headers.get('Host') or '').strip()
+            try:
+                name = (urllib.parse.urlsplit('//' + host).hostname or '').lower()
+            except ValueError:
+                return False
+            return name in ('127.0.0.1', 'localhost', '::1')
+
+        def _send(self, code, body, ctype, extra=None):
+            if isinstance(body, str):
+                body = body.encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('X-Frame-Options', 'DENY')
+            self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+            self.send_header('Content-Security-Policy', csp)
+            for key, val in (extra or {}).items():
+                self.send_header(key, val)
+            self.end_headers()
+            if self.command != 'HEAD':
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _json(self, code, obj):
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
+
+        def _query(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            flag = lambda name: (qs.get(name) or ['0'])[0] in ('1', 'true', 'yes', 'on')
+            return parsed.path, flag
+
+        def do_GET(self):
+            if not self._host_ok():
+                return self._json(403, {'ok': False, 'error': '只允许通过 127.0.0.1 或 localhost 访问'})
+            path, flag = self._query()
+            try:
+                if path in ('/', '/index.html'):
+                    return self._send(200, html, 'text/html; charset=utf-8')
+                if path == '/assets/app.css':
+                    return self._send(200, css, 'text/css; charset=utf-8')
+                if path == '/assets/app.js':
+                    return self._send(200, js, 'text/javascript; charset=utf-8')
+                if path == '/favicon.ico':
+                    return self._send(204, b'', 'image/x-icon')
+                if path == '/api/health':
+                    return self._json(200, {'ok': True, 'version': VERSION})
+                if path == '/api/overview':
+                    data = web_overview(load_config(), web_only=flag('web'), show_all=flag('all'))
+                    return self._json(200, data)
+                if path.startswith('/api/ip/'):
+                    ip = urllib.parse.unquote(path[len('/api/ip/'):])
+                    data = web_ip_detail(ip, load_config(), show_all=flag('all'))
+                    return self._json(200 if data.get('state') != 'invalid' else 400, data)
+                return self._json(404, {'ok': False, 'error': '没有这个页面'})
+            except PermissionError:
+                return self._json(403, {'ok': False, 'error': '请使用 root 运行 liuliang --serve'})
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                return self._json(500, {'ok': False, 'error': str(exc)})
+
+        def do_HEAD(self):
+            return self.do_GET()
+
+        def do_POST(self):
+            if not self._host_ok():
+                return self._json(403, {'ok': False, 'error': '只允许通过 127.0.0.1 或 localhost 访问'})
+            path, _flag = self._query()
+            token = self.headers.get('X-CSRF-Token') or ''
+            if not secrets.compare_digest(token, csrf):
+                return self._json(403, {'ok': False, 'error': '页面已过期，刷新后再试'})
+            ctype = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            if ctype != 'application/json':
+                return self._json(415, {'ok': False, 'error': '请求格式不对'})
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 4096:
+                return self._json(400, {'ok': False, 'error': '请求内容太大或为空'})
+            try:
+                body = json.loads(self.rfile.read(length).decode('utf-8'))
+            except (ValueError, UnicodeDecodeError):
+                return self._json(400, {'ok': False, 'error': '请求内容不是有效的 JSON'})
+            if not isinstance(body, dict):
+                return self._json(400, {'ok': False, 'error': '请求内容不对'})
+            if path == '/api/block':
+                try:
+                    target, blocked = web_block_action(body.get('target'), unblock=bool(body.get('unblock')))
+                except ValueError as exc:
+                    return self._json(400, {'ok': False, 'error': str(exc)})
+                except PermissionError:
+                    return self._json(403, {'ok': False, 'error': '请使用 root 运行 liuliang --serve 才能修改屏蔽名单'})
+                except (OSError, RuntimeError) as exc:
+                    return self._json(500, {'ok': False, 'error': str(exc)})
+                return self._json(200, {'ok': True, 'target': target, 'unblock': bool(body.get('unblock')), 'blocked': blocked})
+            return self._json(404, {'ok': False, 'error': '没有这个操作'})
+
+        def do_PUT(self):
+            return self._json(405, {'ok': False, 'error': '只支持读取和屏蔽操作'})
+
+        do_DELETE = do_PATCH = do_PUT
+
+    class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    try:
+        httpd = Server(('127.0.0.1', port), Handler)
+    except OSError as exc:
+        code = getattr(exc, 'errno', None)
+        if code in (48, 98, 10048, 10013):
+            raise RuntimeError('端口 %d 已被占用，换一个：liuliang --serve %d' % (port, port + 1))
+        raise RuntimeError('启动网页控制台失败：%s' % exc)
+    return httpd
+
+
+def _web_serve(port=WEB_DEFAULT_PORT, announce=True):
+    """启动网页控制台并一直运行，直到 Ctrl+C（端口、配置有问题时用大白话报错）。"""
+    httpd = _web_make_server(port, announce=announce)
+    real = httpd.server_address[1]
+    url = 'http://127.0.0.1:%d' % real
+    if announce:
+        print('liuliang 网页控制台已启动（只监听本机，不对外网开放）')
+        print('  本机打开:  ' + url)
+        print('  远程 VPS:  在自己电脑上运行  ssh -L %d:127.0.0.1:%d root@你的服务器IP' % (real, real))
+        print('             然后在自己电脑浏览器打开上面的地址；Ctrl+C 停止')
+        sys.stdout.flush()
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        if announce:
+            print('\n已停止网页控制台')
+    finally:
+        httpd.server_close()
+    return httpd
+
+
+def serve(port=WEB_DEFAULT_PORT):
+    return _web_serve(port, announce=True)
 
 
 if __name__ == '__main__':

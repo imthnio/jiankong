@@ -2728,4 +2728,246 @@ auth:
 '''
 
 
+class WebConsoleTests(unittest.TestCase):
+    """liuliang --serve 网页控制台：数据口径与终端一致，服务只监听本机，屏蔽写回同一份配置。"""
+    G = 1024 ** 3
+    M = 1024 ** 2
+    K = 1024
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.temp.name)
+        self.old_data, self.old_config = m.DATA, m.CONFIG
+        m.DATA = self.dir
+        m.CONFIG = self.dir / 'config.json'
+        self.now = m.time.time()
+        self.config = {'version': m.VERSION, 'ports': [443, 8443, 30133], 'geo': True, 'web': [443], 'reset_day': 5,
+                       'billing': 'both', 'blocked': ['9.9.9.9'], 'diag': {'udp': 'hysteria'}}
+        m.write_config(self.config)
+        db = m.open_db(self.dir / 'history-v1.db')
+        n, M, G, K = self.now, self.M, self.G, self.K
+        rows = [
+            ('1.1.1.1', n - 120, '日本', '东京', 'Vultr', 500 * M, 300 * M, 0, 0, [443]),
+            ('8.8.8.8', n - 7200, '美国', '洛杉矶', 'China Telecom', 500 * M, 100 * M, 400 * M, 80 * M, [443, 8443]),
+            ('9.9.9.9', n - 100, '', '', '', 300 * M, 300 * M, 0, 0, [443]),
+            ('hy2:30133', n - 300, '', '', '', 1024 * M, 400 * M, 0, 0, []),
+        ]
+        for ip, last, co, ci, isp, week, day, web, webday, ports in rows:
+            db.execute('insert into clients(ip,country,city,isp,last_seen) values(?,?,?,?,?)', (ip, co, ci, isp, last))
+            db.execute('insert into traffic(ts,ip,bytes,web) values(?,?,?,?)', (n - 86400 - 3600, ip, max(0, week - day), max(0, web - webday)))
+            db.execute('insert into traffic(ts,ip,bytes,web) values(?,?,?,?)', (n - 3600, ip, day, webday))
+            for port in ports:
+                db.execute('insert into ip_ports values(?,?,?)', (ip, port, last))
+        db.execute("insert into clients(ip,last_seen) values('4.4.4.4',?)", (n - 500,))
+        db.execute('insert into traffic(ts,ip,bytes,web) values(?,?,?,0)', (n - 3600, '4.4.4.4', 5 * K))
+        db.execute("insert into counters values('up4','4.4.4.4',?)", (5 * K * 3,))
+        for ts, host, b, h in [(n - 9000, 'www.youtube.com', 200 * M, 10), (n - 8000, 'rr1---sn.googlevideo.com', 50 * M, 2),
+                               (n - 7000, 'github.com', 150 * M, 5)]:
+            db.execute('insert into sites(ts,ip,host,bytes,hits,last) values(?,?,?,?,?,?)', (ts, '8.8.8.8', host, b, h, ts))
+        db.execute("insert or replace into metadata values('sites',?)", (json.dumps({'sources': ['journal:xray.service'], 'notes': []}),))
+        db.execute("insert or replace into metadata values('sample',?)", (str(n - 90),))
+        db.execute('create table nic(ts REAL, rx INTEGER, tx INTEGER)')
+        db.execute('insert into nic values(?,?,?)', (n - 3600, 2 * G, 3 * G))
+        db.commit(); db.close()
+
+    def tearDown(self):
+        m.DATA, m.CONFIG = self.old_data, self.old_config
+        self.temp.cleanup()
+
+    def test_overview_matches_terminal_contract(self):
+        out = io.StringIO()
+        with patch.object(m, 'hy_names', return_value={}), contextlib.redirect_stdout(out):
+            m.report(dict(self.config), wide=False)
+        text = out.getvalue()
+        d = m.web_overview(dict(self.config), now=self.now)
+        self.assertEqual(d['title'], '节点 + 网站流量')
+        self.assertEqual([r['ip'] for r in d['rows']], ['1.1.1.1', 'hy2:30133', '8.8.8.8'])
+        self.assertEqual(d['hidden']['parts'], ['1 扫描', '1 屏蔽'])
+        self.assertIn('已隐藏: 1 扫描 · 1 屏蔽', text)
+        self.assertEqual(d['totals']['count'], 3)
+        self.assertEqual(d['totals']['week'], 500 * self.M + 1024 * self.M + 500 * self.M)
+        self.assertEqual(d['totals']['day'], 300 * self.M + 400 * self.M + 100 * self.M)
+        self.assertEqual((d['totals']['nodes'], d['totals']['sites']), (2, 1))
+        self.assertIn('合计  3 个 IP', text)
+        self.assertIn('节点 2 · 网站 1', text)
+        kinds = {r['ip']: r['kind'] for r in d['rows']}
+        self.assertEqual(kinds['8.8.8.8'], '节点+网站')
+        self.assertTrue(d['rows'][1]['is_hy'])
+        self.assertEqual(d['rows'][1]['display'], '端口 30133')
+        pcts = sum(r['week_pct'] for r in d['rows'])
+        self.assertGreater(pcts, 95)
+        self.assertEqual(d['updated']['stamp'], m._web_stamp(self.now - 90))
+        self.assertFalse(d['updated']['stale'])
+        self.assertEqual(d['billing']['cycle'], {'both': 5 * self.G, 'out': 3 * self.G, 'max': 3 * self.G})
+        self.assertTrue(d['billing']['span'].endswith('~01-04'))
+
+    def test_overview_all_and_web_only(self):
+        d_all = m.web_overview(dict(self.config), show_all=True, now=self.now)
+        ips = [r['ip'] for r in d_all['rows']]
+        self.assertIn('9.9.9.9', ips); self.assertIn('4.4.4.4', ips)
+        blocked = next(r for r in d_all['rows'] if r['ip'] == '9.9.9.9')
+        self.assertTrue(blocked['blocked']); self.assertFalse(blocked['can_block'] is False)
+        self.assertEqual(d_all['hidden']['parts'], [])
+        self.assertTrue(any('已屏蔽 IP' in n for n in d_all['notes']))
+        d_web = m.web_overview(dict(self.config), web_only=True, now=self.now)
+        self.assertEqual(d_web['title'], '网站访客')
+        self.assertEqual([r['ip'] for r in d_web['rows']], ['8.8.8.8'])
+        row = d_web['rows'][0]
+        self.assertEqual((row['week'], row['day']), (400 * self.M, 80 * self.M))
+        self.assertEqual(row['week_pct'], 100)
+
+    def test_overview_empty_and_missing_database(self):
+        m.CONFIG = self.dir / 'empty' / 'config.json'
+        m.CONFIG.parent.mkdir()
+        m.write_config(dict(self.config))
+        empty_dir = self.dir / 'empty'
+        old = m.DATA
+        m.DATA = empty_dir
+        try:
+            m.open_db(empty_dir / 'history-v1.db').close()
+            d = m.web_overview(dict(self.config), now=self.now)
+            self.assertEqual(d['state'], 'empty')
+            self.assertIn('近7天没有流量记录', d['empty']['message'])
+            self.assertIn('liuliang --doctor', d['empty']['reasons'][1])
+            (empty_dir / 'history-v1.db').unlink()
+            self.assertEqual(m.web_overview(dict(self.config), now=self.now)['state'], 'no-db')
+        finally:
+            m.DATA = old
+
+    def test_ip_detail_groups_and_states(self):
+        d = m.web_ip_detail('8.8.8.8', dict(self.config), now=self.now)
+        self.assertEqual(d['state'], 'ok')
+        self.assertEqual(d['total_items'], 2)
+        self.assertEqual({g['name'] for g in d['groups']}, {'YouTube', 'GitHub'})
+        yt = next(g for g in d['groups'] if g['name'] == 'YouTube')
+        self.assertEqual(yt['hits'], 12)
+        self.assertEqual(len(yt['hosts']), 2)
+        self.assertEqual(yt['hosts'][0]['host'], 'www.youtube.com')
+        self.assertEqual(d['summary'], {'items': 2, 'hits': 17, 'bytes': 500 * self.M})
+        self.assertEqual(d['info']['city'], '美国-洛杉矶')
+        self.assertEqual(d['info']['ports'], [443, 8443])
+        self.assertEqual(m.web_ip_detail('not-an-ip', dict(self.config))['state'], 'invalid')
+        none = m.web_ip_detail('1.2.3.4', dict(self.config), now=self.now)
+        self.assertEqual(none['state'], 'none'); self.assertIn('没有访问记录', none['message'])
+        self.assertEqual(m.web_ip_detail('1.2.3.4', dict(self.config, sites=False), now=self.now)['state'], 'disabled')
+        db = sqlite3.connect(str(self.dir / 'history-v1.db'))
+        db.execute("insert or replace into metadata values('sites',?)", (json.dumps({'sources': [], 'notes': ['Xray 访问日志没打开']}),))
+        db.commit(); db.close()
+        nos = m.web_ip_detail('1.2.3.4', dict(self.config), now=self.now)
+        self.assertEqual(nos['state'], 'no-sources'); self.assertTrue(nos['can_fix'])
+        self.assertEqual(nos['notes'], ['Xray 访问日志没打开'])
+
+    def test_ip_detail_limit_and_all(self):
+        db = sqlite3.connect(str(self.dir / 'history-v1.db'))
+        n = self.now
+        for i in range(35):
+            db.execute('insert into sites(ts,ip,host,bytes,hits,last) values(?,?,?,?,?,?)',
+                       (n - 1000 - i, '1.1.1.1', 'site%d.test' % i, 1024 * (i + 1), 1, n - 1000 - i))
+        db.commit(); db.close()
+        d = m.web_ip_detail('1.1.1.1', dict(self.config), now=self.now)
+        self.assertEqual(d['total_items'], 35); self.assertEqual(len(d['groups']), 30)
+        self.assertEqual(d['rest']['count'], 5)
+        d_all = m.web_ip_detail('1.1.1.1', dict(self.config), show_all=True, now=self.now)
+        self.assertEqual(len(d_all['groups']), 35); self.assertIsNone(d_all['rest'])
+
+    def test_block_action_writes_same_config(self):
+        target, blocked = m.web_block_action('6.6.6.6')
+        self.assertEqual(target, '6.6.6.6')
+        self.assertEqual(blocked, ['6.6.6.6', '9.9.9.9'])
+        self.assertEqual(json.loads((self.dir / 'config.json').read_text())['blocked'], ['6.6.6.6', '9.9.9.9'])
+        with self.assertRaises(ValueError):
+            m.web_block_action('6.6.6.6')
+        with self.assertRaises(ValueError):
+            m.web_block_action('not-an-ip')
+        t, blocked = m.web_block_action('6.6.6.9/24')
+        self.assertEqual(t, '6.6.6.0/24')
+        self.assertIn('6.6.6.0/24', blocked)
+        _, blocked = m.web_block_action('6.6.6.0/24', unblock=True)
+        self.assertNotIn('6.6.6.0/24', blocked)
+        with self.assertRaises(ValueError):
+            m.web_block_action('6.6.6.0/24', unblock=True)
+
+    def test_http_server_routes_headers_and_guard(self):
+        import http.client
+        import threading
+        probe = socket.socket()
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        with patch.object(m, 'hy_names', return_value={}):
+            httpd = m._web_make_server(port)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        thread.start()
+
+        def req(method, path, body=None, headers=None):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            data = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            conn.close()
+            return resp.status, hdrs, data
+        try:
+            st, hdrs, body = req('GET', '/')
+            self.assertEqual(st, 200)
+            self.assertIn('text/html', hdrs['content-type'])
+            self.assertIn("frame-ancestors 'none'", hdrs['content-security-policy'])
+            self.assertIn("script-src 'self'", hdrs['content-security-policy'])
+            html = body.decode('utf-8')
+            self.assertNotIn('{{CSRF}}', html); self.assertNotIn('{{VERSION}}', html)
+            token = html.split('name="csrf-token" content="', 1)[1].split('"', 1)[0]
+            st, _, css = req('GET', '/assets/app.css')
+            self.assertEqual(st, 200); self.assertIn(b'--glass-blur', css)
+            st, _, js = req('GET', '/assets/app.js')
+            self.assertEqual(st, 200); self.assertIn(b'/api/overview', js)
+            st, _, body = req('GET', '/api/overview')
+            self.assertEqual(st, 200); d = json.loads(body); self.assertEqual(d['state'], 'ok'); self.assertEqual(len(d['rows']), 3)
+            st, _, body = req('GET', '/api/overview?all=1')
+            self.assertEqual(len(json.loads(body)['rows']), 5)
+            st, _, body = req('GET', '/api/ip/8.8.8.8')
+            self.assertEqual(st, 200); self.assertEqual(json.loads(body)['total_items'], 2)
+            st, _, _ = req('GET', '/api/ip/bad-ip'); self.assertEqual(st, 400)
+            st, hdrs, _ = req('GET', '/nope'); self.assertEqual(st, 404); self.assertEqual(hdrs.get('x-content-type-options'), 'nosniff')
+            st, _, _ = req('GET', '/api/overview', headers={'Host': 'evil.example'}); self.assertEqual(st, 403)
+            st, _, _ = req('POST', '/api/block', body=json.dumps({'target': '6.6.6.6'}), headers={'Content-Type': 'application/json'})
+            self.assertEqual(st, 403)
+            st, _, _ = req('POST', '/api/block', body=json.dumps({'target': '6.6.6.6'}),
+                           headers={'Content-Type': 'text/plain', 'X-CSRF-Token': token})
+            self.assertEqual(st, 415)
+            auth = {'Content-Type': 'application/json', 'X-CSRF-Token': token}
+            st, _, _ = req('POST', '/api/block', body=json.dumps({'target': 'bad'}), headers=auth); self.assertEqual(st, 400)
+            st, _, body = req('POST', '/api/block', body=json.dumps({'target': '6.6.6.6'}), headers=auth)
+            self.assertEqual(st, 200); self.assertIn('6.6.6.6', json.loads(body)['blocked'])
+            st, _, body = req('POST', '/api/block', body=json.dumps({'target': '6.6.6.6', 'unblock': True}), headers=auth)
+            self.assertEqual(st, 200); self.assertNotIn('6.6.6.6', json.loads(body)['blocked'])
+            st, _, _ = req('PUT', '/api/block', body='{}', headers=auth); self.assertEqual(st, 405)
+        finally:
+            httpd.shutdown(); httpd.server_close(); thread.join(2)
+
+    def test_serve_port_validation_and_cli_flag(self):
+        with self.assertRaises(ValueError):
+            m._web_make_server(0)
+        with self.assertRaises(ValueError):
+            m._web_make_server(70000)
+        with patch.object(m.sys, 'argv', ['liuliang', '--serve']), patch.object(m, 'serve') as sv:
+            m.main(); sv.assert_called_once_with(8787)
+        with patch.object(m.sys, 'argv', ['liuliang', '--serve', '9001']), patch.object(m, 'serve') as sv:
+            m.main(); sv.assert_called_once_with(9001)
+
+    def test_web_assets_are_self_contained(self):
+        self.assertTrue(m.WEB_HTML.startswith('<!doctype html>'))
+        self.assertIn('--glass-blur', m.WEB_CSS)
+        self.assertIn('prefers-reduced-transparency', m.WEB_CSS)
+        self.assertIn('prefers-reduced-motion', m.WEB_CSS)
+        self.assertIn('/api/overview', m.WEB_JS)
+        # 页面不加载任何外部字体 / 图标 / 脚本（离线 VPS 也能用）
+        self.assertNotIn('http://', m.WEB_HTML); self.assertNotIn('https://', m.WEB_HTML)
+        self.assertNotIn('http', m.WEB_CSS); self.assertNotIn('@import', m.WEB_CSS)
+        self.assertNotIn('https://', m.WEB_JS)
+        for piece in m.WEB_JS.split('http://')[1:]:
+            self.assertTrue(piece.startswith('127.0.0.1'), piece[:30])
+        self.assertNotIn('{{', m.WEB_CSS); self.assertNotIn('{{', m.WEB_JS)
+        self.assertEqual(m.WEB_HTML.count('{{'), 3)   # {{CSRF}} + 两处 {{VERSION}}
+
+
 if __name__=='__main__':unittest.main(verbosity=2)
