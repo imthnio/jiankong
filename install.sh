@@ -661,7 +661,7 @@ def scan_ips(c, rows, config, opened, now, hasweb=True):
     cand, bad = [], set()
     for r in rows:
         ip, w = r[0], r[4]
-        if opened.get(ip) or ip.startswith(HY_PREFIX) or (hasweb and diff(c, ip, since, now, 'web') > 0):
+        if opened.get(ip) or is_virtual_key(ip) or (hasweb and diff(c, ip, since, now, 'web') > 0):
             continue
         d = dirs.get(ip)
         if (tiny and w < tiny) or (small and w < small and d and min(d) == 0 and max(d) > 0):
@@ -729,7 +729,7 @@ def drop_local(counters, pairs, local):
 
 def collect(config, sniffer=None, sites=None):
     if config.get('backend') == 'diag':
-        hy = HyStats(config['ports']) if (config.get('diag') or {}).get('udp') == 'hysteria' else None
+        hy = make_udp_stats(config)
         diag_tick(config, True, sniffer=sniffer, sites=sites, hy=hy)
         if config.get('geo', True):
             geo_resolve()
@@ -782,6 +782,8 @@ def geo_resolve():
                 break
             if ip.startswith(HY_PREFIX):   # hy2 按用户记的流量，没有 IP
                 c.execute("UPDATE clients SET country='',city='hy2节点',geo_due=? WHERE ip=?", (now + 30 * 86400, ip)); c.commit(); continue
+            if ip.startswith(TSUBASA_PREFIX):   # tsubasa 按用户记的流量，没有 IP
+                c.execute("UPDATE clients SET country='',city='tsubasa节点',geo_due=? WHERE ip=?", (now + 30 * 86400, ip)); c.commit(); continue
             if is_nat_ip(ip):   # 内网地址查不到归属地，不浪费网络
                 c.execute("UPDATE clients SET country='',city='内网',geo_due=? WHERE ip=?", (now + 30 * 86400, ip)); c.commit(); continue
             try:
@@ -795,7 +797,7 @@ def geo_resolve():
 
 
 PROXY_PROCESS = re.compile(
-    r'(xray|v2ray|sing-box|hysteria|tuic|juicity|shadowsocks|ss-server|ssserver|trojan|anytls|shadowtls|naive|gost|brook)',
+    r'(xray|v2ray|sing-box|hysteria|tsubasa|tuic|juicity|shadowsocks|ss-server|ssserver|trojan|anytls|shadowtls|naive|gost|brook)',
     re.I,
 )
 
@@ -901,17 +903,20 @@ def server_ports(group, bounds):
     （NAT VPS 经常把内部端口分在这个区间里）。
     """
     tcp = {item['port'] for item in group if item['proto'] == 'tcp'}
+    tcp_open = {item['port'] for item in group if item['proto'] == 'tcp' and item['scope'] != 'loop'}
     udp = [item for item in group if item['proto'] == 'udp']
     udp_open = [item for item in udp if item['scope'] != 'loop']
-    if tcp:
+    if tcp_open:
         ports = set(tcp)
         ports.update(item['port'] for item in udp_open if item['port'] in tcp or not in_ephemeral(item['port'], bounds))
         return ports
+    if tcp and not udp_open:
+        return set(tcp)
     chosen = udp_open or udp
     outside = {item['port'] for item in chosen if not in_ephemeral(item['port'], bounds)}
-    if outside:
-        return outside
-    return {item['port'] for item in chosen}
+    ports = set(tcp)
+    ports.update(outside if outside else {item['port'] for item in chosen})
+    return ports
 
 
 def detect_ports(proxy_only=True):
@@ -940,6 +945,8 @@ def scan_ports(proxy_only=True):
                 public.add(port)
             else:
                 loopback.add(port)
+    # Tsubasa 的 fake-TCP 模式用 raw socket 监听，ss 看不到端口；从进程参数和配置文件补齐。
+    public.update(tsubasa_server_ports())
     # 非代理进程的对外 TCP 端口：文件传输网站、面板等。UDP 不收，
     # 不然 dhclient 这类客户端的 UDP 端口会混进来。
     service = {
@@ -1603,9 +1610,16 @@ def detect_diag_sources():
             tcp = 'raw'
         if udp is None:
             udp = 'raw'
-    # 最后一招：hy2 节点自己的流量统计接口（只有 UDP 代理用得上）。
-    if udp is None and hy_processes():
-        udp = 'hysteria'
+    # 最后一招：hy2 / tsubasa 节点自己的流量统计接口（只有 UDP 代理用得上）。
+    if udp is None:
+        has_hy = bool(hy_processes())
+        has_ts = bool(tsubasa_processes())
+        if has_hy and has_ts:
+            udp = 'hysteria+tsubasa'
+        elif has_hy:
+            udp = 'hysteria'
+        elif has_ts:
+            udp = 'tsubasa'
     return {'tcp': tcp, 'udp': udp}
 
 
@@ -1655,7 +1669,9 @@ def explain_diag(detail, sources):
         'conntrack': 'UDP 读取 conntrack',
         'raw': 'UDP 按网卡计数',
         'hysteria': 'UDP 读取 hy2 节点自带的流量统计（按用户，看不到来访 IP）',
-    }.get(sources.get('udp'), 'UDP 统计不到（纯 UDP 代理如 hy2 这次没有字节数）')
+        'tsubasa': 'UDP 读取 Tsubasa 节点自带的 -control 流量统计（按用户，看不到来访 IP）',
+        'hysteria+tsubasa': 'UDP 读取 hy2 与 Tsubasa 节点自带的流量统计（按用户，看不到来访 IP）',
+    }.get(sources.get('udp'), 'UDP 统计不到（纯 UDP 代理如 hy2 / Tsubasa 这次没有字节数）')
     print('nftables 不可用' + why + '。改用连接采样，安装继续：' + tcp_how + '；' + udp_how + '。')
 
 
@@ -1876,6 +1892,12 @@ class PacketPump:
 # 纯 UDP 的 hy2 节点用别的办法一个字节都数不到，只能问它自己。
 # 这个接口只给「用户」的流量，不给来访 IP，所以这类流量在表格里记成 hy2:端口（多用户时 hy2:端口/用户名）。
 HY_PREFIX = 'hy2:'
+TSUBASA_PREFIX = 'tsubasa:'
+
+
+def is_virtual_key(key):
+    """按节点/用户记账、没有真实来访 IP 的虚拟键（如 hy2:30133、tsubasa:15300/alice）。"""
+    return str(key).startswith((HY_PREFIX, TSUBASA_PREFIX))
 
 
 def hy_processes():
@@ -1974,9 +1996,12 @@ def hy_names():
 
 
 def hy_show(key):
-    """表格 IP 栏：hy2:30133 → 端口 30133，hy2:30133/alice → 端口 30133/alice；真 IP 原样。"""
+    """表格 IP 栏：hy2:30133 → 端口 30133，tsubasa:15300/alice → 端口 15300/alice；真 IP 原样。"""
     key = str(key)
-    return '端口 ' + key[len(HY_PREFIX):] if key.startswith(HY_PREFIX) else key
+    for prefix in (HY_PREFIX, TSUBASA_PREFIX):
+        if key.startswith(prefix):
+            return '端口 ' + key[len(prefix):]
+    return key
 
 
 def hy_label(port, user):
@@ -2062,6 +2087,315 @@ class HyStats:
             except Exception:
                 continue
         return activity
+
+
+# ---- Tsubasa 协议支持（tsubasa-tun / tsubasa-server / tsubasa-middle） ----
+# Tsubasa 默认监听 UDP 15300（支持端口区间如 :15300-15307），也支持 fake-TCP（raw socket，
+# ss 看不到端口）和 -control 本地控制接口（GET /v1/users 按用户累计流量，GET /v1/flows 列出打开的流）。
+TSUBASA_BINS = {'tsubasa-tun', 'tsubasa-server', 'tsubasa-middle'}
+TSUBASA_BOOL_FLAGS = {
+    'fec', 'harq', 'cc', 'obfs', 'reorder', 'streams', 'tail-repair',
+    'gateway', 'multi', 'client-to-client', 'calibrate', 'pmtu', 'v', 'version',
+}
+
+
+def tsubasa_parse_conf(path):
+    """解析 Tsubasa 的 TOML/INI 配置文件（key = value），忽略注释与段落标题。"""
+    out = {}
+    try:
+        text = Path(path).read_text(errors='replace')
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or line.startswith(';') or line.startswith('['):
+            continue
+        if '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if val and val[0] in ('"', "'"):
+            q = val[0]
+            end = val.find(q, 1)
+            val = val[1:end] if end != -1 else val[1:]
+        else:
+            val = val.split('#', 1)[0].strip()
+        if key:
+            out[key] = val
+    return out
+
+
+def tsubasa_cli_flags(argv):
+    """解析 Go flag 风格的命令行参数：-key val / --key=val / -streams。"""
+    out = {}
+    args = list(argv[1:])
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not arg.startswith('-') or arg in ('-', '--'):
+            i += 1
+            continue
+        body = arg.lstrip('-')
+        if '=' in body:
+            k, v = body.split('=', 1)
+            out[k.lower()] = v
+            i += 1
+            continue
+        k = body.lower()
+        if k in TSUBASA_BOOL_FLAGS:
+            out[k] = 'true'
+            i += 1
+            continue
+        if i + 1 < len(args) and not args[i + 1].startswith('-'):
+            out[k] = args[i + 1]
+            i += 2
+        else:
+            out[k] = 'true'
+            i += 1
+    return out
+
+
+def tsubasa_settings(argv, cwd='/'):
+    """合并 -config 文件与命令行参数（命令行覆盖配置文件）。"""
+    cli = tsubasa_cli_flags(argv)
+    cfg_path = cli.get('config')
+    settings = {}
+    resolved_cfg = None
+    if cfg_path:
+        resolved_cfg = Path(cwd, cfg_path)
+        settings.update(tsubasa_parse_conf(resolved_cfg))
+    settings.update(cli)
+    return settings, resolved_cfg
+
+
+def tsubasa_parse_listen_ports(addr):
+    """解析 Tsubasa 的 listen 地址：HOST:PORT 或 HOST:FIRST-LAST（最多 64 个端口）。"""
+    text = str(addr or '').strip()
+    if not text:
+        return []
+    # 去掉 IPv6 方括号部分以便取最后的冒号
+    if text.startswith('['):
+        idx = text.find(']:')
+        if idx == -1:
+            return []
+        port_part = text[idx + 2:]
+    else:
+        if ':' not in text:
+            return []
+        port_part = text.rsplit(':', 1)[1]
+    port_part = port_part.strip()
+    if '-' in port_part:
+        lo_s, hi_s = port_part.split('-', 1)
+        if lo_s.isdigit() and hi_s.isdigit():
+            lo, hi = int(lo_s), int(hi_s)
+            if 1 <= lo <= hi <= 65535 and (hi - lo) < 64:
+                return list(range(lo, hi + 1))
+        return []
+    if port_part.isdigit():
+        p = int(port_part)
+        if 1 <= p <= 65535:
+            return [p]
+    return []
+
+
+def tsubasa_node_ports(settings):
+    """从 Tsubasa 服务端配置中提取全部对外监听端口。"""
+    ports = set()
+    ports.update(tsubasa_parse_listen_ports(settings.get('listen') or ':15300'))
+    for key in ('tcp-listen', 'carry-listen'):
+        if settings.get(key):
+            ports.update(tsubasa_parse_listen_ports(settings[key]))
+    return sorted(ports)
+
+
+def tsubasa_processes(proc='/proc'):
+    """正在运行的 Tsubasa 服务端：[(pid, 程序名, 命令行, 工作目录)]。忽略 tsubasa-tun 客户端模式。"""
+    found = []
+    for d in Path(proc).glob('[0-9]*'):
+        try:
+            argv = [a.decode(errors='replace') for a in (d / 'cmdline').read_bytes().split(b'\0') if a]
+            if not argv:
+                continue
+            name = os.path.basename(argv[0]).lower()
+            if name not in TSUBASA_BINS:
+                continue
+            try:
+                cwd = os.readlink(str(d / 'cwd'))
+            except OSError:
+                cwd = '/'
+        except OSError:
+            continue
+        if name == 'tsubasa-tun':
+            settings, _cfg = tsubasa_settings(argv, cwd)
+            if str(settings.get('mode') or '').lower() != 'server':
+                continue
+        found.append((d.name, name, argv, cwd))
+    return found
+
+
+def tsubasa_nodes(selected=None, proc='/proc'):
+    """正在运行的 Tsubasa 服务端节点：[(端口列表, pid, 程序名, 配置文件或None, control地址或'', 是否开streams)]。"""
+    nodes = []
+    sel = set(selected) if selected is not None else None
+    for pid, name, argv, cwd in tsubasa_processes(proc=proc):
+        settings, cfg_path = tsubasa_settings(argv, cwd)
+        ports = tsubasa_node_ports(settings)
+        if not ports:
+            continue
+        if sel is not None and not any(p in sel for p in ports):
+            continue
+        control = str(settings.get('control') or '').strip() if name == 'tsubasa-tun' else ''
+        streams = str(settings.get('streams') or '').lower() in ('1', 'true', 'yes', 'on') if name == 'tsubasa-tun' else False
+        nodes.append((ports, pid, name, cfg_path, control, streams))
+    return sorted(nodes, key=lambda x: (x[0][0], x[1]))
+
+
+def tsubasa_server_ports(proc='/proc'):
+    """所有运行中的 Tsubasa 服务端监听端口集合（补齐 fake-TCP 等 raw socket 监听）。"""
+    ports = set()
+    try:
+        for plist, _pid, _name, _cfg, _ctl, _streams in tsubasa_nodes(proc=proc):
+            ports.update(plist)
+    except Exception:
+        pass
+    return ports
+
+
+def tsubasa_label(port, user):
+    """Tsubasa 虚拟键：共享密码（用户名为空）写 tsubasa:端口，多用户写 tsubasa:端口/用户名。"""
+    clean = ''.join(ch for ch in str(user or '') if ch.isprintable())[:24]
+    return TSUBASA_PREFIX + str(port) + ('' if not clean else '/' + clean)
+
+
+def tsubasa_http_get(control_addr, path, timeout=2):
+    """访问 Tsubasa -control 接口（支持 127.0.0.1:PORT / [::1]:PORT / unix:/path）并返回 JSON。"""
+    import http.client
+    addr = str(control_addr or '').strip()
+    if not addr:
+        return None
+    if addr.startswith('unix:'):
+        sock_path = addr[5:]
+        class _UnixHTTP(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.settimeout(self.timeout)
+                self.sock.connect(sock_path)
+        conn = _UnixHTTP('localhost', timeout=timeout)
+    else:
+        host, port = split_host_port(addr)
+        if host is None or port is None:
+            return None
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request('GET', path)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        return json.loads(resp.read().decode('utf-8', 'replace'))
+    finally:
+        conn.close()
+
+
+def tsubasa_users(control_addr, timeout=2):
+    """读取 GET /v1/users：{用户名: 累计总字节}。"""
+    data = tsubasa_http_get(control_addr, '/v1/users', timeout=timeout)
+    out = {}
+    if not isinstance(data, list):
+        return out
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        user = str(item.get('name') or '')
+        total = int(item.get('bytes_from_client') or 0) + int(item.get('bytes_to_client') or 0)
+        if total >= 0:
+            out[user] = out.get(user, 0) + total
+    return out
+
+
+def tsubasa_flows(control_addr, timeout=2):
+    """读取 GET /v1/flows：返回当前打开的连接列表。"""
+    data = tsubasa_http_get(control_addr, '/v1/flows', timeout=timeout)
+    return data if isinstance(data, list) else []
+
+
+class TsubasaStats:
+    """后台采样时轮询 Tsubasa -control 的 /v1/users（累计值做差分，节点重启自动归零续算）。"""
+
+    def __init__(self, ports):
+        self.ports = set(ports)
+        self.nodes = []
+        self.prev = {}
+        self.refresh()
+
+    def refresh(self):
+        try:
+            self.nodes = [
+                (plist[0], ctl)
+                for plist, _pid, _name, _cfg, ctl, _streams in tsubasa_nodes(self.ports)
+                if ctl
+            ]
+        except Exception:
+            self.nodes = []
+
+    def drain(self):
+        activity = {}
+        for port, ctl in self.nodes:
+            try:
+                users = tsubasa_users(ctl)
+            except Exception:
+                continue
+            for user, total in users.items():
+                key = (ctl, user)
+                before = self.prev.get(key)
+                self.prev[key] = total
+                if before is None:
+                    delta = total
+                else:
+                    delta = total - before if total >= before else total
+                if delta > 0:
+                    label = tsubasa_label(port, user)
+                    activity[label] = activity.get(label, 0) + delta
+        return activity
+
+
+class CombinedUdpStats:
+    """同时轮询多个 UDP 节点自带统计接口（如 hy2 + Tsubasa）。"""
+
+    def __init__(self, stats_list):
+        self.items = [s for s in stats_list if s is not None]
+
+    @property
+    def ports(self):
+        return self.items[0].ports if self.items else set()
+
+    @ports.setter
+    def ports(self, value):
+        for item in self.items:
+            item.ports = set(value)
+
+    def refresh(self):
+        for item in self.items:
+            item.refresh()
+
+    def drain(self):
+        activity = {}
+        for item in self.items:
+            for k, v in item.drain().items():
+                activity[k] = activity.get(k, 0) + v
+        return activity
+
+
+def make_udp_stats(config):
+    udp = (config.get('diag') or {}).get('udp')
+    ports = config.get('ports') or []
+    if udp == 'hysteria':
+        return HyStats(ports)
+    if udp == 'tsubasa':
+        return TsubasaStats(ports)
+    if udp == 'hysteria+tsubasa':
+        return CombinedUdpStats([HyStats(ports), TsubasaStats(ports)])
+    return None
 
 
 class ClosedWatcher:
@@ -2356,7 +2690,7 @@ def flow_port(key):
 def record_nft_ports(c, pairs, now):
     """把 nft port4/port6 集合里的 (ip, port, expires) 写入 ip_ports。"""
     for ip, port, exp in pairs or ():
-        if not ip or str(ip).startswith(HY_PREFIX):
+        if not ip or is_virtual_key(ip):
             continue
         seen = now - max(0.0, SET_TIMEOUT - exp) if exp is not None else now
         c.execute('INSERT INTO ip_ports(ip,port,last_seen) VALUES(?,?,?) '
@@ -2369,13 +2703,13 @@ def record_ports(c, flows, now, pairs=()):
     for key, value in (flows or {}).items():
         port = flow_port(key)
         ip = value[0] if value else None
-        if port is None or not ip or str(ip).startswith(HY_PREFIX):
+        if port is None or not ip or is_virtual_key(ip):
             continue
         c.execute('INSERT INTO ip_ports(ip,port,last_seen) VALUES(?,?,?) '
                   'ON CONFLICT(ip,port) DO UPDATE SET last_seen=max(ip_ports.last_seen, excluded.last_seen)',
                   (str(ip), port, now))
     for ip, port in pairs or ():
-        if not ip or port is None or str(ip).startswith(HY_PREFIX):
+        if not ip or port is None or is_virtual_key(ip):
             continue
         c.execute('INSERT INTO ip_ports(ip,port,last_seen) VALUES(?,?,?) '
                   'ON CONFLICT(ip,port) DO UPDATE SET last_seen=max(ip_ports.last_seen, excluded.last_seen)',
@@ -2584,7 +2918,7 @@ def diag_daemon(config):
         except OSError as exc:
             print('liuliang: ' + str(exc), file=sys.stderr, flush=True)
             pump = None
-    hy = HyStats(config['ports']) if sources.get('udp') == 'hysteria' else None
+    hy = make_udp_stats(config)
     sniffer = start_sniffer(config)
     sites = start_sites(config)
     last = 0
@@ -2639,7 +2973,8 @@ SITE_RESCAN = 300    # 每隔这么久重新找一次代理的访问日志（代
 SITE_PROCESS = re.compile(r'(xray|v2ray|sing-box)', re.I)
 SITE_MANUAL = ('Xray/V2Ray 配置里写 "log": {"access": "/var/log/xray/access.log"}（不能是 none），'
                'sing-box 配置里 "log": {"level": "info"}，'
-               'Hysteria2 在启动它的服务文件里写 export HYSTERIA_LOG_LEVEL=debug，改完重启代理。')
+               'Hysteria2 在启动它的服务文件里写 export HYSTERIA_LOG_LEVEL=debug，'
+               'Tsubasa 在 tsubasa-tun 启动参数加上 -control 127.0.0.1:19000 与 -streams，改完重启代理。')
 SITE_HELP = ('解决办法：在 VPS 上运行 liuliang --enable-log，自动打开代理的访问记录（会先备份原配置，代理重启几秒），'
              '过几分钟再来看。想自己改的话：' + SITE_MANUAL)
 
@@ -2891,7 +3226,7 @@ def service_unit(pid):
     return found[-1] if found else None
 
 
-PROXY_NAMES = {'xray': 'Xray', 'v2ray': 'V2Ray', 'sing-box': 'sing-box', 'hysteria': 'Hysteria2'}
+PROXY_NAMES = {'xray': 'Xray', 'v2ray': 'V2Ray', 'sing-box': 'sing-box', 'hysteria': 'Hysteria2', 'tsubasa': 'Tsubasa'}
 PANEL = re.compile(r'(x-ui|3x-ui|s-ui|h-ui|marzban|hiddify|v2board|xrayr|v2bx)', re.I)
 # liuliang --enable-log 打开的访问日志写在这里。文件由 liuliang 读完后定期清空，不会越写越大。
 ACCESS_DIR = Path('/var/log/liuliang-access')
@@ -3304,7 +3639,7 @@ def check_config(kind, exe, argv, cwd):
 # OpenRC 在 /etc/init.d/，systemd 在 /etc/systemd/system/ 等目录。
 # 一键脚本常用 xray-node-1、sing-box-xxx 这类名字，所以按「启动文件里写着这个配置文件路径」来找。
 SERVICE_DIRS = ('/etc/init.d', '/etc/systemd/system', '/lib/systemd/system', '/usr/lib/systemd/system')
-SERVICE_NAME = re.compile(r'(xray|v2ray|sing-?box|hysteria|node)', re.I)
+SERVICE_NAME = re.compile(r'(xray|v2ray|sing-?box|hysteria|tsubasa|node)', re.I)
 
 
 def services_for_config(config, dirs=SERVICE_DIRS):
@@ -3755,6 +4090,8 @@ class SiteTracker:
         self.closed = {}   # 已关闭、日志还没对上的流：key -> (ip, up, down, 关闭时间)
         self.usage = {}    # (ip, 域名) -> [字节, 次数, 最近一次打开的时间]
         self.recent_hosts = {}  # ip -> {域名: [近期次数, 最近时间]}，用于给 UDP/QUIC 周期增量归属流量
+        self.tsubasa_ctl = []   # [(主端口, control_addr)]，开启 -control 的 tsubasa-tun 节点
+        self.tsubasa_flow_base = {}  # (ctl, user, kind, to, opened) -> 上次累计字节
         self.status = None  # 还没找过日志时不写状态，免得报表误说「读不到」
 
     def start(self):
@@ -3783,8 +4120,20 @@ class SiteTracker:
             if self.journal is not None:
                 self.journal.close()
             self.journal = JournalFollower(units) if units else None
+        try:
+            ts_ctl = [
+                (plist[0], ctl)
+                for plist, _pid, _name, _cfg, ctl, _streams in tsubasa_nodes(self.ports)
+                if ctl
+            ]
+        except Exception:
+            ts_ctl = []
+        src_list = [kind + ':' + p for kind, p in sources]
+        for _p, ctl in ts_ctl:
+            src_list.append('tsubasa-control:' + ctl)
         with self.lock:
-            self.status = {'sources': [kind + ':' + p for kind, p in sources], 'notes': notes}
+            self.tsubasa_ctl = ts_ctl
+            self.status = {'sources': src_list, 'notes': notes}
 
     def _run(self):
         scanned = 0
@@ -3800,6 +4149,7 @@ class SiteTracker:
                 if self.journal is not None:
                     lines += self.journal.lines()
                 self.tick(now, lines)
+                self.poll_tsubasa(now)
             except Exception as exc:
                 print('liuliang: 网站记录 ' + str(exc), file=sys.stderr, flush=True)
             time.sleep(POLL)
@@ -3902,6 +4252,51 @@ class SiteTracker:
                     use = self.usage.setdefault((ip, h), [0, 0, 0])
                     use[0] += part
 
+    def poll_tsubasa(self, now, fetcher=None):
+        """轮询开启了 -control 的 tsubasa-tun 节点（GET /v1/flows），按流增量记录访问域名与精确字节。"""
+        with self.lock:
+            nodes = list(self.tsubasa_ctl)
+        if not nodes:
+            return
+        get_flows = fetcher or tsubasa_flows
+        active_keys = set()
+        for port, ctl in nodes:
+            try:
+                flows = get_flows(ctl)
+            except Exception:
+                continue
+            with self.lock:
+                for item in flows or ():
+                    if not isinstance(item, dict):
+                        continue
+                    dst_host, dst_port = split_target(str(item.get('to') or ''))
+                    if dst_host is None or dst_port == 53:
+                        continue
+                    host = clean_host(dst_host)
+                    if not host:
+                        continue
+                    user = str(item.get('user') or '')
+                    kind = str(item.get('kind') or '')
+                    opened = str(item.get('opened') or '')
+                    total = int(item.get('bytes_from_client') or 0) + int(item.get('bytes_to_client') or 0)
+                    fkey = (ctl, user, kind, str(item.get('to') or ''), opened)
+                    active_keys.add(fkey)
+                    before = self.tsubasa_flow_base.get(fkey)
+                    self.tsubasa_flow_base[fkey] = total
+                    is_new = before is None
+                    delta = total if is_new else (total - before if total >= before else total)
+                    label = tsubasa_label(port, user)
+                    use = self.usage.setdefault((label, host), [0, 0, now])
+                    if delta > 0:
+                        use[0] += delta
+                    if is_new:
+                        use[1] += 1
+                    use[2] = now
+        with self.lock:
+            for k in list(self.tsubasa_flow_base):
+                if k not in active_keys:
+                    del self.tsubasa_flow_base[k]
+
     def feed_ip_deltas(self, ip_deltas, now):
         """每个采样周期（60s）拿到内核/采样器算出的各 IP 真实总流量增量后，
         若该 IP 在本周期的域名已记流量小于总增量（常见于 Hysteria2/TUIC 等 UDP 协议或内核未开 conntrack 字节计数），
@@ -3910,7 +4305,7 @@ class SiteTracker:
             return
         with self.lock:
             for ip, delta in ip_deltas.items():
-                if delta <= 0 or str(ip).startswith(HY_PREFIX):
+                if delta <= 0 or is_virtual_key(ip):
                     continue
                 # 统计本周期该 IP 已通过 ss/conntrack 精确记到域名上的字节
                 already = 0
@@ -4111,7 +4506,7 @@ def install(args):
     backend, sources, nft_detail = probe_backend(nft_text)
     if backend == 'diag':
         explain_diag(nft_detail, sources)
-        if sources.get('udp') == 'hysteria':
+        if sources.get('udp') in ('hysteria', 'hysteria+tsubasa'):
             enable_hy_stats(selected)
     if updating and not args.ports:
         added = sorted(set(selected) - set(existing['ports']))
@@ -4344,7 +4739,7 @@ def doctor():
         if diag.get('udp') == 'conntrack' and not (conntrack_text() or '').strip():
             print(ok(False) + ' conntrack 一条连接都没有，UDP（hy2/tuic）数不到：重跑一键安装会换成别的办法')
         for port, _pid, path, stats in hy_nodes(set(config['ports'])):
-            if diag.get('udp') != 'hysteria':
+            if diag.get('udp') not in ('hysteria', 'hysteria+tsubasa'):
                 break
             good = False
             if stats:
@@ -4355,6 +4750,21 @@ def doctor():
                     pass
             print(ok(good) + ' hy2 节点 %d 流量统计接口：' % port + ('%s 正常' % stats[0] if good else
                   ('配置里有但连不上（节点改完配置还没重启？）' if stats else '没打开（%s 里没有 trafficStats），重跑一键安装会自动打开' % path)))
+    for plist, _pid, tname, _cfg, ctl, streams in tsubasa_nodes(set(config['ports'])):
+        pstr = '%d-%d' % (plist[0], plist[-1]) if len(plist) > 1 else str(plist[0])
+        if tname == 'tsubasa-tun':
+            stream_tip = '已开 -streams' if streams else '未开 -streams（高丢包下 TCP 会退化为慢速包模式，建议加上 -streams）'
+            if ctl:
+                good = False
+                try:
+                    good = tsubasa_http_get(ctl, '/v1/users', timeout=2) is not None
+                except Exception:
+                    pass
+                print(ok(good) + ' Tsubasa 节点 %s（%s）：-control %s %s' % (pstr, stream_tip, ctl, '正常' if good else '连不上'))
+            else:
+                print(ok(True) + ' Tsubasa 节点 %s（%s；加 -control 127.0.0.1:19000 可查看按流访问记录）' % (pstr, stream_tip))
+        else:
+            print(ok(True) + ' Tsubasa 节点 %s（%s）' % (pstr, tname))
     print('  网站端口：' + (','.join(map(str, config.get('web') or [])) or '无'))
     try:
         backends = backend_ports()
@@ -4385,7 +4795,7 @@ def doctor():
         nbad = sum(1 for _p, _k, r in checks if not r[0])
         if not checks and not sources:
             # 只跑网站、没有节点的机器：没有代理就没有访问日志，这是正常的，不打 ✘。
-            print('  代理访问日志：本机没有运行 Xray / V2Ray / sing-box / Hysteria2，不需要（只统计网站访客）')
+            print('  代理访问日志：本机没有运行 Xray / V2Ray / sing-box / Hysteria2 / Tsubasa，不需要（只统计网站访客）')
         else:
             print(log_summary(bool(sources), nbad, ok) + ' 代理访问日志：' + ('、'.join(names) or '没找到') + ('（%d 个节点没开）' % nbad if nbad else ''))
         for note in notes:
@@ -4647,7 +5057,7 @@ def report(config, web_only=False, show_all=False, wide=False):
         raw_clients = list(c.execute(f'select {sel} from clients where last_seen>=? order by last_seen desc', (now - 604800,)))
         if config.get('geo', True) and sys.stdout.isatty():
             unresolved = [rec[0] for rec in raw_clients if not rec[1] and not rec[2]
-                          and not str(rec[0]).startswith(HY_PREFIX) and not is_nat_ip(rec[0]) and not is_cloudflare(rec[0])]
+                          and not is_virtual_key(rec[0]) and not is_nat_ip(rec[0]) and not is_cloudflare(rec[0])]
             if unresolved:
                 resolved_map = {}
                 # 打开表格时顺手补查几个还没归属地的 IP：最多 2.5 秒，接口慢就先不等，
@@ -4704,6 +5114,11 @@ def report(config, web_only=False, show_all=False, wide=False):
                 place = place or 'hy2 节点'
                 net = '-'
                 plist = [int(port)] if port.isdigit() else []
+            elif ip.startswith(TSUBASA_PREFIX):
+                port = ip[len(TSUBASA_PREFIX):].split('/')[0]
+                place = 'Tsubasa 节点'
+                net = '-'
+                plist = [int(port)] if port.isdigit() else []
             elif not plist and single_port is not None and not web_only:
                 plist = [single_port]
             if bnets and blocked_match(ip, bnets):
@@ -4733,10 +5148,13 @@ def report(config, web_only=False, show_all=False, wide=False):
         notes = []
         if hidden_parts:
             notes.append('已隐藏: ' + ' · '.join(hidden_parts) + '（liuliang --all 查看）')
-        if any(r[0].startswith(HY_PREFIX) for r in rows):
+        if any(is_virtual_key(r[0]) for r in rows):
             gw = nat_gateway()
-            notes.append('提示: hy2 节点无法获取真实来源 IP（%s），按端口统计总流量' % ('NAT 网关 ' + gw if gw else '容器环境'))
-        if (config.get('diag') or {}).get('udp') == 'hysteria' and not web_only:
+            has_hy_row = any(r[0].startswith(HY_PREFIX) for r in rows)
+            has_ts_row = any(r[0].startswith(TSUBASA_PREFIX) for r in rows)
+            vname = 'hy2/Tsubasa' if (has_hy_row and has_ts_row) else ('Tsubasa' if has_ts_row else 'hy2')
+            notes.append('提示: %s 节点无法获取真实来源 IP（%s），按端口统计总流量' % (vname, 'NAT 网关 ' + gw if gw else '容器环境'))
+        if (config.get('diag') or {}).get('udp') in ('hysteria', 'hysteria+tsubasa') and not web_only:
             if names is None:
                 names = hy_names()
             idle = [p for p in config['ports'] if p in names and not c.execute(
@@ -4769,7 +5187,7 @@ def report(config, web_only=False, show_all=False, wide=False):
             if cfhidden and not c.execute("select 1 from metadata where key='realip_last'").fetchone():
                 print(col('提示: 只看到 Cloudflare IP、没有真实访客，运行 liuliang --doctor 排查', Y))
             return
-        hyonly = all(r[0].startswith(HY_PREFIX) for r in rows)
+        hyonly = all(is_virtual_key(r[0]) for r in rows)
         showkind = (not web_only) and any(r[7] != '节点' for r in rows)
         # 终端宽度：够宽显示标准表（7 天流量后面带占比条）；太窄时不带 24 小时和占比条；--wide 显示全部。
         cols = shutil.get_terminal_size((80, 24)).columns if sys.stdout.isatty() else 120
@@ -4796,7 +5214,7 @@ def report(config, web_only=False, show_all=False, wide=False):
         tstyles = []
         for idx, (ip, net, pl, d, w, ls, age, kind, plist) in enumerate(rows, 1):
             ptxt = port_text(plist)
-            ip_label = (hy_show(ip) if ip.startswith(HY_PREFIX) else ip_text(ip, wide)) + (' [封]' if ip in bset else '')
+            ip_label = (hy_show(ip) if is_virtual_key(ip) else ip_text(ip, wide)) + (' [封]' if ip in bset else '')
             city_txt = short(pl, 16 if wide else 12)
             # 宽表保留具体时间（方便对日志）；默认表用「3 分钟前」这种大白话，一眼看出谁刚用过。
             if wide:
@@ -4839,7 +5257,7 @@ def report(config, web_only=False, show_all=False, wide=False):
                     tstyles.append([st_num, st_port, st_ip, st_city, st_d, st_w, st_ts])
         fmt_table(headers, trows, aligns, tstyles)
         real = [r for r in rows if r[7] != 'CF节点']
-        unit = '个节点' if real and all(r[0].startswith(HY_PREFIX) for r in real) else '个 IP'
+        unit = '个节点' if real and all(is_virtual_key(r[0]) for r in real) else '个 IP'
         extra = ''
         if showkind and not hyonly and real and not narrow:
             sites_n = sum(1 for r in real if '网站' in r[7])
@@ -4948,7 +5366,7 @@ def choose_ip(config, picks, show_all=False, wide=False):
             else:
                 found = normalize_ip(rest)
                 target = str(found) if found is not None else None
-            if target is None or target.startswith(HY_PREFIX):
+            if target is None or is_virtual_key(target):
                 print('没有这个序号，也不是有效的公网 IP')
                 continue
             try:
@@ -5058,7 +5476,7 @@ def site_report(ip, config=None, show_all=False, wide=False):
         rows = distribute_site_bytes(c, ip, raw_rows, total, since, now)
         info = c.execute('select * from clients where ip=?', (ip,)).fetchone()
         info = dict(zip([d[0] for d in c.execute('select * from clients limit 0').description], info)) if info else {}
-        if (config is None or config.get('geo', True)) and sys.stdout.isatty() and not info.get('country') and not info.get('city') and not ip.startswith(HY_PREFIX) and not is_nat_ip(ip) and not is_cloudflare(ip):
+        if (config is None or config.get('geo', True)) and sys.stdout.isatty() and not info.get('country') and not info.get('city') and not is_virtual_key(ip) and not is_nat_ip(ip) and not is_cloudflare(ip):
             try:
                 uco, uci, uisp = geo_lookup(ip)
                 info['country'], info['city'], info['isp'] = uco, uci, uisp
@@ -5100,7 +5518,7 @@ def site_report(ip, config=None, show_all=False, wide=False):
             return False
         notes = status.get('notes') or []
         if not status.get('sources'):
-            print('看不到这个 IP 访问了哪些网站：liuliang 要读代理（Xray/sing-box/Hysteria2）自己的访问记录，现在读不到。')
+            print('看不到这个 IP 访问了哪些网站：liuliang 要读代理（Xray/sing-box/Hysteria2/Tsubasa）自己的访问记录，现在读不到。')
             for note in notes:
                 print('  原因：' + note)
             if can_enable([], notes):

@@ -2728,4 +2728,131 @@ auth:
 '''
 
 
+class TsubasaTests(unittest.TestCase):
+    def test_proxy_and_service_regex_match_tsubasa(self):
+        for name in ('tsubasa-tun', 'tsubasa-server', 'tsubasa-middle'):
+            self.assertIsNotNone(m.PROXY_PROCESS.search(name))
+        self.assertIsNotNone(m.SERVICE_NAME.search('tsubasa-tun.service'))
+        self.assertIsNotNone(m.SERVICE_NAME.search('tsubasa'))
+        self.assertEqual(m.PROXY_NAMES['tsubasa'], 'Tsubasa')
+
+    def test_parse_listen_ports_single_range_ipv6_and_limit(self):
+        self.assertEqual(m.tsubasa_parse_listen_ports(':15300'), [15300])
+        self.assertEqual(m.tsubasa_parse_listen_ports('0.0.0.0:15300-15303'), [15300, 15301, 15302, 15303])
+        self.assertEqual(m.tsubasa_parse_listen_ports('[::]:15300-15301'), [15300, 15301])
+        self.assertEqual(m.tsubasa_parse_listen_ports(':15300-15400'), [])  # >64 ports rejected
+        self.assertEqual(m.tsubasa_parse_listen_ports('bad'), [])
+
+    def test_tsubasa_settings_and_nodes_from_proc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / 'proc'
+            cfg = Path(tmp) / 'tun.conf'
+            cfg.write_text(
+                '# comment\n'
+                'mode = "server"\n'
+                'listen = ":15300-15302"\n'
+                'control = "127.0.0.1:19000"\n'
+                'streams = true\n',
+                encoding='utf-8',
+            )
+            # 1) tsubasa-tun server via -config
+            p1 = proc / '101'
+            p1.mkdir(parents=True)
+            (p1 / 'cmdline').write_bytes(b'/usr/local/bin/tsubasa-tun\0-config\0' + str(cfg).encode() + b'\0')
+            # 2) tsubasa-tun client (must be ignored)
+            p2 = proc / '102'
+            p2.mkdir(parents=True)
+            (p2 / 'cmdline').write_bytes(b'/usr/local/bin/tsubasa-tun\0-mode\0client\0-server\0example.com:15300\0')
+            # 3) tsubasa-server with fake-TCP & default port override
+            p3 = proc / '103'
+            p3.mkdir(parents=True)
+            (p3 / 'cmdline').write_bytes(b'/usr/local/bin/tsubasa-server\0-listen\0:15400\0-transport\0faketcp\0')
+
+            nodes = m.tsubasa_nodes(proc=str(proc))
+            self.assertEqual(len(nodes), 2)
+            self.assertEqual(nodes[0][0], [15300, 15301, 15302])
+            self.assertEqual(nodes[0][2], 'tsubasa-tun')
+            self.assertEqual(nodes[0][4], '127.0.0.1:19000')
+            self.assertTrue(nodes[0][5])
+            self.assertEqual(nodes[1][0], [15400])
+            self.assertEqual(nodes[1][2], 'tsubasa-server')
+            self.assertEqual(m.tsubasa_server_ports(proc=str(proc)), {15300, 15301, 15302, 15400})
+
+    def test_scan_ports_includes_tsubasa_faketcp_and_loopback_control(self):
+        # 模拟 tsubasa-tun 监听临时端口区间 UDP 45000 + 回环 -control 127.0.0.1:19000
+        sock_table = (
+            'tcp LISTEN 0 128 127.0.0.1:19000 0.0.0.0:* users:(("tsubasa-tun",pid=101,fd=5))\n'
+            'udp UNCONN 0 0 0.0.0.0:45000 0.0.0.0:* users:(("tsubasa-tun",pid=101,fd=6))\n'
+        )
+        with patch.object(m, 'read_socket_table', return_value=sock_table), \
+             patch.object(m, 'tsubasa_server_ports', return_value={15400}):
+            ports, src, web = m.scan_ports(proxy_only=True)
+        self.assertEqual(src, 'proxy')
+        self.assertEqual(ports, [15400, 45000])
+        self.assertEqual(web, [])
+
+    def test_tsubasa_stats_delta_and_restart_reset(self):
+        samples = iter([
+            {'': 1000, 'alice': 500},
+            {'': 1600, 'alice': 500},
+            {'': 200, 'alice': 300},  # restarted -> counters reset
+        ])
+        with patch.object(m, 'tsubasa_nodes', return_value=[([15300], '101', 'tsubasa-tun', None, '127.0.0.1:19000', True)]), \
+             patch.object(m, 'tsubasa_users', side_effect=lambda ctl: next(samples)):
+            st = m.TsubasaStats([15300])
+            self.assertEqual(st.drain(), {'tsubasa:15300': 1000, 'tsubasa:15300/alice': 500})
+            self.assertEqual(st.drain(), {'tsubasa:15300': 600})
+            self.assertEqual(st.drain(), {'tsubasa:15300': 200, 'tsubasa:15300/alice': 300})
+
+    def test_tsubasa_http_get_over_loopback(self):
+        import http.server, threading
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'[{"name":"alice","bytes_from_client":120,"bytes_to_client":380}]' if self.path == '/v1/users' else b'[]'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *args):
+                pass
+        srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.assertEqual(m.tsubasa_users(f'127.0.0.1:{port}'), {'alice': 500})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_site_tracker_poll_tsubasa_flows(self):
+        tr = m.SiteTracker([15300])
+        tr.tsubasa_ctl = [(15300, '127.0.0.1:19000')]
+        seq = iter([
+            [
+                {'user': 'alice', 'kind': 'tcp', 'to': 'www.youtube.com:443', 'bytes_from_client': 100, 'bytes_to_client': 900, 'opened': '2026-12-24T01:00:00Z'},
+                {'user': 'alice', 'kind': 'udp', 'to': '8.8.8.8:53', 'bytes_from_client': 50, 'bytes_to_client': 50, 'opened': '2026-12-24T01:00:00Z'},
+            ],
+            [
+                {'user': 'alice', 'kind': 'tcp', 'to': 'www.youtube.com:443', 'bytes_from_client': 150, 'bytes_to_client': 1850, 'opened': '2026-12-24T01:00:00Z'},
+            ],
+        ])
+        tr.poll_tsubasa(1000.0, fetcher=lambda ctl: next(seq))
+        tr.poll_tsubasa(1002.0, fetcher=lambda ctl: next(seq))
+        used, _status = tr.drain()
+        self.assertIn(('tsubasa:15300/alice', 'www.youtube.com'), used)
+        self.assertEqual(used[('tsubasa:15300/alice', 'www.youtube.com')][:2], [2000, 1])
+        self.assertNotIn(('tsubasa:15300/alice', '8.8.8.8'), used)
+
+    def test_detect_diag_sources_tsubasa_fallback(self):
+        with patch.object(m, 'ss_works', return_value=True), \
+             patch.object(m, 'conntrack_text', return_value=''), \
+             patch.object(m, 'raw_possible', return_value=False), \
+             patch.object(m, 'hy_processes', return_value=[]), \
+             patch.object(m, 'tsubasa_processes', return_value=[('101', 'tsubasa-tun', ['tsubasa-tun', '-mode', 'server'], '/')]):
+            self.assertEqual(m.detect_diag_sources(), {'tcp': 'ss', 'udp': 'tsubasa'})
+        self.assertTrue(m.is_virtual_key('tsubasa:15300/alice'))
+        self.assertEqual(m.hy_show('tsubasa:15300/alice'), '端口 15300/alice')
+
+
 if __name__=='__main__':unittest.main(verbosity=2)
